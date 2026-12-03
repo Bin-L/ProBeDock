@@ -4,7 +4,7 @@
 
 # ProbeDock
 
-> 当前版本：**`v0.0.1`** ｜ 开源协议：[Apache License 2.0](LICENSE)
+> 当前版本：**`v0.0.2`** ｜ 开源协议：[Apache License 2.0](LICENSE)
 
 Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台（原名 Tracebench）。桌面端采用 **Tauri 2 + React 19 + TypeScript**，底层独立 Rust 守护进程 `trace-capture.exe` 负责跨电脑环境自动探测、双引擎调试探针连接（SEGGER **J-Link DLL 直连** / **`probe-rs`**）、多工具链编译与固件烧录、Cortex-M 现场诊断、CMSIS-SVD 寄存器解码、实时示波器波形与 **MCP 闭环调试调度**。
 
