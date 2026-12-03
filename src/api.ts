@@ -57,12 +57,18 @@ export const api = {
     return httpJson("/api/ports", undefined, 4000);
   },
 
-  async readLogs(after: number, raw = true, limit = 400): Promise<LogPage> {
-    if (isDesktop() && limit === 400) {
-      return window.__TAURI__!.core.invoke<LogPage>("read_logs", { after, raw });
+  async readLogs(after: number, raw = true, limit = 400, tail?: number): Promise<LogPage> {
+    if (isDesktop()) {
+      return window.__TAURI__!.core.invoke<LogPage>("read_logs", {
+        after,
+        raw,
+        limit,
+        tail: tail ?? null,
+      });
     }
+    const tailQs = tail !== undefined ? `&tail=${tail}` : "";
     return httpJson<LogPage>(
-      `/api/logs?after=${after}&limit=${limit}${raw ? "&raw=1" : ""}`,
+      `/api/logs?after=${after}&limit=${limit}${tailQs}${raw ? "&raw=1" : ""}`,
       undefined,
       4000
     );

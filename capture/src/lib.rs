@@ -95,6 +95,8 @@ pub struct Row {
     #[serde(default = "default_epoch")]
     pub epoch: u64,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,6 +222,19 @@ impl SessionStore {
         raw_text: String,
         bump_epoch: bool,
     ) -> Row {
+        let direction = matches!(source.as_str(), "RTT" | "UART" | "SWO").then(|| "rx".to_owned());
+        self.push_with_direction(source, direction, channel, channel_name, raw_text, bump_epoch)
+    }
+
+    pub fn push_with_direction(
+        &self,
+        source: String,
+        direction: Option<String>,
+        channel: Option<u32>,
+        channel_name: Option<String>,
+        raw_text: String,
+        bump_epoch: bool,
+    ) -> Row {
         let clean = strip_ansi(&raw_text);
         let raw = (clean != raw_text).then_some(raw_text);
 
@@ -249,6 +264,7 @@ impl SessionStore {
                 ts: now,
                 epoch: st.epoch,
                 source,
+                direction,
                 channel,
                 channel_name,
                 text: clean,
@@ -289,6 +305,7 @@ impl SessionStore {
                 ts: now_ms(),
                 epoch: st.epoch,
                 source: "SYS".into(),
+                direction: None,
                 channel: None,
                 channel_name: None,
                 text,
@@ -464,8 +481,24 @@ impl SessionStore {
                             .map(|r| {
                                 let id = r["id"].as_u64().unwrap_or(0);
                                 let src = r["source"].as_str().unwrap_or("");
+                                let dir = r["direction"].as_str();
+                                let ch_name = r["channel_name"].as_str();
                                 let txt = r["text"].as_str().unwrap_or("");
-                                format!("[#{id} {src}] {txt}")
+                                match dir {
+                                    Some("tx") if src == "SYS" => {
+                                        let label = ch_name.unwrap_or(src);
+                                        format!("[#{id} {label} TX] {txt}")
+                                    }
+                                    Some("rx") => {
+                                        if src == "RTT" {
+                                            if let Some(ch) = r["channel"].as_u64() {
+                                                return format!("[#{id} RTT#{ch} RX] {txt}");
+                                            }
+                                        }
+                                        format!("[#{id} {src} RX] {txt}")
+                                    }
+                                    _ => format!("[#{id} {src}] {txt}"),
+                                }
                             })
                             .collect()
                     })
@@ -645,7 +678,20 @@ impl SessionStore {
                 continue;
             };
             if let Some(src) = source_filter.filter(|s| !s.eq_ignore_ascii_case("ALL")) {
-                if !row.source.eq_ignore_ascii_case(src) {
+                let is_tx_target = row.source == "SYS"
+                    && (row.direction.as_deref() == Some("tx")
+                        || row.text.starts_with("TX UART ")
+                        || row.text.starts_with("TX RTT"))
+                    && ((src.eq_ignore_ascii_case("UART")
+                        && (row.channel_name.as_deref() == Some("UART")
+                            || row.text.starts_with("TX UART ")))
+                        || (src.eq_ignore_ascii_case("RTT")
+                            && (row
+                                .channel_name
+                                .as_deref()
+                                .is_some_and(|n| n.starts_with("RTT"))
+                                || row.text.starts_with("TX RTT"))));
+                if !row.source.eq_ignore_ascii_case(src) && !is_tx_target {
                     continue;
                 }
             }
@@ -1833,15 +1879,26 @@ impl Daemon {
             bytes
         };
 
+        let preview = if req.hex.is_some()
+            || payload
+                .iter()
+                .any(|&b| b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t'))
+        {
+            input::format_raw_hex_lines(&payload).join(" / ")
+        } else {
+            String::from_utf8_lossy(&payload).trim_end().to_owned()
+        };
+
         let target = req.target.trim().to_ascii_lowercase();
         let sent = match target.as_str() {
             "uart" | "com" => {
                 let n = self.uart.write(payload.clone())?;
-                self.store.push(
+                self.store.push_with_direction(
                     "SYS".into(),
+                    Some("tx".into()),
                     None,
-                    None,
-                    format!("TX UART ({n}B): {}", String::from_utf8_lossy(&payload).trim_end()),
+                    Some("UART".into()),
+                    format!("TX UART: {preview}"),
                     false,
                 );
                 n
@@ -1856,11 +1913,12 @@ impl Daemon {
                 } else {
                     self.jlink.write_rtt(ch, payload.clone())?
                 };
-                self.store.push(
+                self.store.push_with_direction(
                     "SYS".into(),
+                    Some("tx".into()),
                     Some(ch),
-                    None,
-                    format!("TX RTT#{ch} ({n}B): {}", String::from_utf8_lossy(&payload).trim_end()),
+                    Some(format!("RTT#{ch}")),
+                    format!("TX RTT#{ch}: {preview}"),
                     false,
                 );
                 n
@@ -2077,6 +2135,13 @@ impl Daemon {
         };
 
         *self.rtt_mode.lock().unwrap() = "direct".into();
+        if let Some(ref addr) = res.rtt_address {
+            let mut guard = self.config.lock().unwrap();
+            if guard.rtt_address.as_deref() != Some(addr.as_str()) {
+                guard.rtt_address = Some(addr.clone());
+                let _ = save_config(&guard, Some(&self.config_path));
+            }
+        }
         let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
         if let Some(ref sha) = res.sha256 {
             let mut guard = self.flash_loop_guard.lock().unwrap();
@@ -3866,6 +3931,72 @@ mod tests {
             .read_session_file("../config.json", 0, 10, None, None)
             .unwrap_err();
         assert!(traversal_err.contains("非法") || traversal_err.contains("禁止"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tx_rx_direction_tags_and_replay_transport_filters_work() {
+        let dir = std::env::temp_dir().join(format!("tracebench_dir_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = SessionStore::new(dir.clone(), "dir").unwrap();
+
+        let tx_uart = store.push_with_direction(
+            "SYS".into(),
+            Some("tx".into()),
+            None,
+            Some("UART".into()),
+            "TX UART: HEX F4 00 00 00 00 00 00 C8  | ........".into(),
+            false,
+        );
+        let rx_uart = store.push(
+            "UART".into(),
+            None,
+            Some("COM3".into()),
+            "HEX F4 01 09 00 00 00 00 33  | .......3".into(),
+            false,
+        );
+        let tx_rtt = store.push_with_direction(
+            "SYS".into(),
+            Some("tx".into()),
+            Some(0),
+            Some("RTT#0".into()),
+            "TX RTT#0: help".into(),
+            false,
+        );
+        let rx_rtt = store.push("RTT".into(), Some(0), Some("Terminal".into()), "ok".into(), false);
+
+        assert_eq!(tx_uart.direction.as_deref(), Some("tx"));
+        assert_eq!(rx_uart.direction.as_deref(), Some("rx"));
+        assert_eq!(tx_rtt.direction.as_deref(), Some("tx"));
+        assert_eq!(rx_rtt.direction.as_deref(), Some("rx"));
+
+        let page = store.query_page(&LogQuery {
+            tail: Some(10),
+            compact: true,
+            ..Default::default()
+        });
+        let lines: Vec<String> = page["compact_lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert!(lines[0].contains("[#1 UART TX]"));
+        assert!(lines[1].contains("[#2 UART RX]"));
+        assert!(lines[2].contains("[#3 RTT#0 TX]"));
+        assert!(lines[3].contains("[#4 RTT#0 RX]"));
+
+        // `expect_logs` with source="UART" must still only match device RX rows, not host TX echoes
+        let rx_only = store
+            .expect_logs(&["F4".into()], &[], 0, false, Some("UART"), None, 200)
+            .unwrap();
+        assert_eq!(rx_only["matched_row"]["id"], rx_uart.id);
+
+        let sessions = store.list_sessions().unwrap();
+        let fname = sessions["sessions"][0]["file"].as_str().unwrap();
+        let replay_uart = store.read_session_file(fname, 0, 20, Some("UART"), None).unwrap();
+        assert_eq!(replay_uart["rows"].as_array().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

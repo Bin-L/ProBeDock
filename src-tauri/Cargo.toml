@@ -2,6 +2,11 @@
 name = "tracebench"
 version = "0.0.1"
 edition = "2021"
+default-run = "ProbeDock"
+
+[[bin]]
+name = "ProbeDock"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

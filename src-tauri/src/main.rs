@@ -102,9 +102,17 @@ async fn read_logs(
     channel: Option<u32>,
     contains: Option<String>,
     raw: Option<bool>,
+    limit: Option<usize>,
+    tail: Option<usize>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut qs = format!("/api/logs?after={after}");
+        if let Some(lim) = limit {
+            qs.push_str(&format!("&limit={lim}"));
+        }
+        if let Some(t) = tail {
+            qs.push_str(&format!("&tail={t}"));
+        }
         if let Some(ep) = epoch {
             qs.push_str(&format!("&epoch={ep}"));
         }

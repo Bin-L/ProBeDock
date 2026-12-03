@@ -22,7 +22,7 @@ const PLOT_COLORS = [
 ];
 
 type DragTool = "zoom" | "pan";
-type ScaleMode = "independent" | "shared";
+type ScaleMode = "independent" | "stacked" | "shared";
 
 interface DragState {
   kind: "zoom" | "pan";
@@ -37,16 +37,19 @@ interface DragState {
 
 export function WaveformDock({
   samples,
+  totalCount,
   onClear,
   onClose,
 }: {
   samples: TelemetrySample[];
+  totalCount?: number;
   onClear: () => void;
   onClose: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [paused, setPaused] = useState(false);
-  const [pausedAtCount, setPausedAtCount] = useState(0);
+  const [frozenSamples, setFrozenSamples] = useState<TelemetrySample[] | null>(null);
+  const [pausedAtTotal, setPausedAtTotal] = useState(0);
   const [followLive, setFollowLive] = useState(true);
   const [windowLen, setWindowLen] = useState<number>(160);
   const [xRange, setXRange] = useState<[number, number] | null>(null);
@@ -54,6 +57,7 @@ export function WaveformDock({
   const [dragTool, setDragTool] = useState<DragTool>("zoom");
   const [scaleMode, setScaleMode] = useState<ScaleMode>("independent");
   const [hiddenChannels, setHiddenChannels] = useState<Set<string>>(() => new Set());
+  const [hoveredChannel, setHoveredChannel] = useState<string | null>(null);
   const [showTable, setShowTable] = useState(false);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [dragRect, setDragRect] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(
@@ -62,34 +66,85 @@ export function WaveformDock({
   const dragRef = useRef<DragState | null>(null);
   const layoutRef = useRef({ leftPad: 56, rightPad: 14, topPad: 12, botPad: 18, plotW: 300, plotH: 140 });
 
-  const stats = useMemo(() => summarizeTelemetrySeries(samples), [samples]);
-  const allNames = useMemo(() => stats.slice(0, 12).map((s) => s.name), [stats]);
+  // While paused, freeze an immutable snapshot so ring-buffer eviction (.slice(-4000)) never shifts the graph.
+  const plotSamples = frozenSamples ?? samples;
+  const liveTotalCount = totalCount ?? samples.length;
+
+  const stats = useMemo(() => summarizeTelemetrySeries(plotSamples), [plotSamples]);
+
+  // Compute current active [viewStart, viewEnd] in sample indices.
+  const [viewStart, viewEnd] = useMemo<[number, number]>(() => {
+    const n = plotSamples.length;
+    if (n <= 1) return [0, Math.max(0, n - 1)];
+    if (!followLive && xRange) {
+      return clampViewWindow(n, xRange[0], xRange[1], 3);
+    }
+    const end = Math.max(0, n - 1);
+    const span = windowLen <= 0 ? n : Math.min(windowLen, n);
+    const start = Math.max(0, end - span + 1);
+    return [start, end];
+  }, [plotSamples.length, followLive, xRange, windowLen]);
+
+  // Hide one-shot log-line artifacts (count < 2 and absent from current viewport) once real series exist.
+  const displayStats = useMemo(() => {
+    const hasMulti = stats.some((s) => s.count >= 2);
+    if (!hasMulti) return stats;
+    const lo = Math.max(0, Math.floor(viewStart));
+    const hi = Math.min(plotSamples.length - 1, Math.ceil(viewEnd));
+    const inWinKeys = new Set<string>();
+    for (let i = lo; i <= hi; i++) {
+      for (const k of Object.keys(plotSamples[i].values)) {
+        inWinKeys.add(k);
+      }
+    }
+    return stats.filter((s) => s.count >= 2 || inWinKeys.has(s.name));
+  }, [stats, plotSamples, viewStart, viewEnd]);
+
+  const allNames = useMemo(() => displayStats.map((s) => s.name), [displayStats]);
   const visibleNames = useMemo(
     () => allNames.filter((n) => !hiddenChannels.has(n)),
     [allNames, hiddenChannels]
   );
 
-  // Compute current active [viewStart, viewEnd] in sample indices.
-  const [viewStart, viewEnd] = useMemo<[number, number]>(() => {
-    const n = samples.length;
-    if (n <= 1) return [0, Math.max(0, n - 1)];
-    if (!followLive && xRange) {
-      return clampViewWindow(n, xRange[0], xRange[1], 3);
-    }
-    const anchor = paused ? Math.min(pausedAtCount, n) : n;
-    const end = Math.max(0, anchor - 1);
-    const span = windowLen <= 0 ? n : Math.min(windowLen, anchor);
-    const start = Math.max(0, end - span + 1);
-    return [start, end];
-  }, [samples.length, followLive, xRange, paused, pausedAtCount, windowLen]);
+  const pendingNewCount = paused ? Math.max(0, liveTotalCount - pausedAtTotal) : 0;
 
-  const pendingNewCount = paused ? Math.max(0, samples.length - pausedAtCount) : 0;
+  // Collect per-channel points and stats in the current viewport once.
+  const windowSeries = useMemo(() => {
+    const lo = Math.floor(viewStart);
+    const hi = Math.ceil(viewEnd);
+    const map = new Map<
+      string,
+      { pts: ReturnType<typeof collectChannelPoints>; min: number; max: number; isFlat: boolean; range: { min: number; max: number } }
+    >();
+    for (const name of visibleNames) {
+      const pts = collectChannelPoints(plotSamples, lo, hi, name);
+      if (pts.length === 0) continue;
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (const p of pts) {
+        if (p.value < minV) minV = p.value;
+        if (p.value > maxV) maxV = p.value;
+      }
+      const isFlat = Math.abs(maxV - minV) < 1e-6;
+      const range = computeSeriesRange(pts.map((p) => p.value));
+      map.set(name, { pts, min: minV, max: maxV, isFlat, range });
+    }
+    return map;
+  }, [plotSamples, viewStart, viewEnd, visibleNames]);
+
+  const activeVisibleNames = useMemo(
+    () => visibleNames.filter((n) => windowSeries.has(n)),
+    [visibleNames, windowSeries]
+  );
+
+  const primaryName =
+    hoveredChannel && windowSeries.has(hoveredChannel)
+      ? hoveredChannel
+      : activeVisibleNames[0] ?? visibleNames[0] ?? "";
 
   // Map each visible channel to its current active Y range (per-channel or shared).
   const channelRanges = useMemo(() => {
     const map = new Map<string, { min: number; max: number }>();
-    const lo = Math.floor(viewStart);
-    const hi = Math.ceil(viewEnd);
     if (scaleMode === "shared") {
       if (yRange) {
         for (const name of visibleNames) {
@@ -98,9 +153,10 @@ export function WaveformDock({
         return map;
       }
       const allVals: number[] = [];
-      for (const name of visibleNames) {
-        for (const pt of collectChannelPoints(samples, lo, hi, name)) {
-          allVals.push(pt.value);
+      for (const name of activeVisibleNames) {
+        const entry = windowSeries.get(name);
+        if (entry) {
+          for (const pt of entry.pts) allVals.push(pt.value);
         }
       }
       const shared = computeSeriesRange(allVals);
@@ -109,36 +165,49 @@ export function WaveformDock({
     }
 
     for (const name of visibleNames) {
-      const pts = collectChannelPoints(samples, lo, hi, name);
-      const base = computeSeriesRange(pts.map((p) => p.value));
-      if (yRange && !followLive) {
-        // Interpret shared relative yRange? Keep independent auto-fit crisp inside visible window.
-        map.set(name, base);
-      } else {
-        map.set(name, base);
+      const entry = windowSeries.get(name);
+      if (entry) {
+        map.set(name, entry.range);
       }
     }
     return map;
-  }, [samples, viewStart, viewEnd, visibleNames, scaleMode, yRange, followLive]);
+  }, [visibleNames, activeVisibleNames, windowSeries, scaleMode, yRange]);
 
-  const togglePause = () => {
-    if (paused) {
-      setPaused(false);
-      setFollowLive(true);
-      setXRange(null);
-      setYRange(null);
-    } else {
-      setPausedAtCount(samples.length);
-      setPaused(true);
-    }
-  };
+  const stackedHeight = useMemo(() => {
+    if (scaleMode !== "stacked") return 188;
+    return Math.max(188, activeVisibleNames.length * 46 + 30);
+  }, [scaleMode, activeVisibleNames.length]);
+
+  const enterPause = useCallback(
+    (nextRange?: [number, number] | null) => {
+      if (!paused) {
+        setFrozenSamples(samples);
+        setPausedAtTotal(liveTotalCount);
+        setPaused(true);
+      }
+      if (nextRange !== undefined) {
+        setFollowLive(false);
+        setXRange(nextRange);
+      }
+    },
+    [paused, samples, liveTotalCount]
+  );
 
   const resetAutoFit = useCallback(() => {
+    setFrozenSamples(null);
     setPaused(false);
     setFollowLive(true);
     setXRange(null);
     setYRange(null);
   }, []);
+
+  const togglePause = () => {
+    if (paused) {
+      resetAutoFit();
+    } else {
+      enterPause();
+    }
+  };
 
   const toggleChannel = (name: string, isolate: boolean) => {
     setHiddenChannels((prev) => {
@@ -161,7 +230,7 @@ export function WaveformDock({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onWheel = (e: WheelEvent) => {
-      if (samples.length < 2) return;
+      if (plotSamples.length < 2) return;
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
       const { leftPad, plotW } = layoutRef.current;
@@ -171,13 +240,8 @@ export function WaveformDock({
       if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
         const delta = e.shiftKey ? e.deltaY : e.deltaX;
         const shift = (delta / 360) * span;
-        const next = clampViewWindow(samples.length, viewStart + shift, viewEnd + shift, 3);
-        setPaused((p) => {
-          if (!p) setPausedAtCount(samples.length);
-          return true;
-        });
-        setFollowLive(false);
-        setXRange(next);
+        const next = clampViewWindow(plotSamples.length, viewStart + shift, viewEnd + shift, 3);
+        enterPause(next);
         return;
       }
 
@@ -191,24 +255,19 @@ export function WaveformDock({
       }
 
       const factor = e.deltaY > 0 ? 1.25 : 1 / 1.25;
-      const nextSpan = Math.min(samples.length - 1, Math.max(3, span * factor));
+      const nextSpan = Math.min(plotSamples.length - 1, Math.max(3, span * factor));
       const anchor = viewStart + span * ratio;
       const next = clampViewWindow(
-        samples.length,
+        plotSamples.length,
         anchor - nextSpan * ratio,
         anchor + nextSpan * (1 - ratio),
         3
       );
-      setPaused((p) => {
-        if (!p) setPausedAtCount(samples.length);
-        return true;
-      });
-      setFollowLive(false);
-      setXRange(next);
+      enterPause(next);
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
-  }, [samples.length, viewStart, viewEnd, scaleMode, channelRanges, visibleNames]);
+  }, [plotSamples.length, viewStart, viewEnd, scaleMode, channelRanges, visibleNames, enterPause]);
 
   // Draw waveform grid, continuous multi-channel lines, markers, selection box & crosshair.
   useLayoutEffect(() => {
@@ -227,33 +286,150 @@ export function WaveformDock({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    if (samples.length < 2 || visibleNames.length === 0) {
+    if (plotSamples.length < 2 || visibleNames.length === 0 || activeVisibleNames.length === 0) {
       ctx.fillStyle = "#94a3b8";
       ctx.font = "12px sans-serif";
       ctx.fillText(
         visibleNames.length === 0 && allNames.length > 0
           ? "当前通道已被全部隐藏，请点击上方图例芯片重新显示。"
-          : "等待数值遥测（支持 key=val，FireWater `1.2,3.4` 或 Raw HEX JustFloat 帧）…",
+          : visibleNames.length > 0
+            ? "当前视图窗口内暂无所选通道的采样点（可切换「全部」或点「自适应 1:1」）。"
+            : "等待数值遥测（支持 key=val，FireWater `1.2,3.4` 或 Raw HEX JustFloat 帧）…",
         14,
         h / 2
       );
       return;
     }
 
-    const leftPad = 56;
-    const rightPad = 14;
+    const leftPad = scaleMode === "stacked" ? 76 : 56;
+    const rightPad = scaleMode === "stacked" ? 14 : 88;
     const topPad = 12;
     const botPad = 18;
     const plotW = Math.max(40, w - leftPad - rightPad);
     const plotH = Math.max(40, h - topPad - botPad);
     layoutRef.current = { leftPad, rightPad, topPad, botPad, plotW, plotH };
 
-    const primaryRange = channelRanges.get(visibleNames[0]) ?? { min: -1, max: 1 };
+    const loIdx = Math.max(0, Math.floor(viewStart));
+    const hiIdx = Math.min(plotSamples.length - 1, Math.ceil(viewEnd));
+    const span = Math.max(1e-6, viewEnd - viewStart);
+    const showDots = viewEnd - viewStart <= 75;
+    const primaryRange = channelRanges.get(primaryName) ?? { min: -1, max: 1 };
 
-    // Grid + left Y-axis ticks (primary channel in independent mode, shared range in shared mode)
+    // X ticks (start, end sample timestamps)
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "10.5px monospace";
+    ctx.fillText(`#${loIdx + 1} (${formatClock(plotSamples[loIdx].ts)})`, leftPad, h - 4);
+    if (hiIdx > loIdx) {
+      const endText = `#${hiIdx + 1} (${formatClock(plotSamples[hiIdx].ts)})`;
+      const tw = ctx.measureText(endText).width;
+      ctx.fillText(endText, Math.max(leftPad + 120, leftPad + plotW - tw), h - 4);
+    }
+
+    if (scaleMode === "stacked") {
+      const laneGap = 6;
+      const laneTotalH = plotH / Math.max(1, activeVisibleNames.length);
+      const laneInnerH = Math.max(18, laneTotalH - laneGap);
+
+      // Vertical grid lines
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.lineWidth = 1;
+      for (let g = 1; g < 4; g++) {
+        const gx = leftPad + (plotW * g) / 4;
+        ctx.beginPath();
+        ctx.moveTo(gx, topPad);
+        ctx.lineTo(gx, topPad + plotH);
+        ctx.stroke();
+      }
+
+      activeVisibleNames.forEach((name, laneIdx) => {
+        const entry = windowSeries.get(name);
+        if (!entry) return;
+        const laneTop = topPad + laneIdx * laneTotalH;
+        const laneBot = laneTop + laneInnerH;
+        const colorIdx = Math.max(0, allNames.indexOf(name));
+        const color = PLOT_COLORS[colorIdx % PLOT_COLORS.length];
+        const isSpot = hoveredChannel === name;
+        const dim = hoveredChannel !== null && !isSpot;
+
+        ctx.save();
+        ctx.globalAlpha = dim ? 0.28 : 1;
+
+        // Subtle lane band + divider
+        ctx.fillStyle = laneIdx % 2 === 0 ? "rgba(148, 163, 184, 0.04)" : "transparent";
+        ctx.fillRect(leftPad, laneTop, plotW, laneInnerH);
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.18)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(leftPad, laneBot + laneGap * 0.5);
+        ctx.lineTo(leftPad + plotW, laneBot + laneGap * 0.5);
+        ctx.stroke();
+
+        // Left track label & range
+        const latestPt = entry.pts[entry.pts.length - 1];
+        ctx.fillStyle = color;
+        ctx.font = "600 10.5px monospace";
+        ctx.fillText(name, 4, laneTop + 12);
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "10px monospace";
+        ctx.fillText(formatAxisNum(latestPt.value), 4, laneTop + 24);
+        ctx.fillText(
+          entry.isFlat ? "平" : `${formatAxisNum(entry.min)}~${formatAxisNum(entry.max)}`,
+          4,
+          laneTop + 35
+        );
+
+        // Clip trace inside lane
+        ctx.beginPath();
+        ctx.rect(leftPad, laneTop + 1, plotW, Math.max(10, laneInnerH - 2));
+        ctx.clip();
+
+        const yr = Math.max(1e-9, entry.range.max - entry.range.min);
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = isSpot ? 2.4 : 1.7;
+        ctx.beginPath();
+        entry.pts.forEach((pt, idx) => {
+          const x = leftPad + ((pt.index - viewStart) / span) * plotW;
+          const y = entry.isFlat
+            ? laneTop + laneInnerH * 0.5
+            : laneTop + 3 + (laneInnerH - 6) * (1 - (pt.value - entry.range.min) / yr);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        if (showDots || entry.pts.length === 1) {
+          for (const pt of entry.pts) {
+            const x = leftPad + ((pt.index - viewStart) / span) * plotW;
+            const y = entry.isFlat
+              ? laneTop + laneInnerH * 0.5
+              : laneTop + 3 + (laneInnerH - 6) * (1 - (pt.value - entry.range.min) / yr);
+            ctx.beginPath();
+            ctx.arc(x, y, 2.0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        ctx.restore();
+      });
+
+      // Shared hover crosshair across all tracks
+      if (hoverIdx !== null && hoverIdx >= loIdx && hoverIdx <= hiIdx) {
+        const cx = leftPad + ((hoverIdx - viewStart) / span) * plotW;
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.7)";
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(cx, topPad);
+        ctx.lineTo(cx, topPad + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      return;
+    }
+
+    // Grid + left Y-axis ticks (hovered/primary channel in independent mode, shared range in shared mode)
     ctx.strokeStyle = "rgba(148, 163, 184, 0.2)";
     ctx.lineWidth = 1;
-    ctx.fillStyle = "#94a3b8";
+    ctx.fillStyle = hoveredChannel ? PLOT_COLORS[Math.max(0, allNames.indexOf(primaryName)) % PLOT_COLORS.length] : "#94a3b8";
     ctx.font = "10.5px monospace";
     for (let g = 0; g <= 4; g++) {
       const y = topPad + (plotH * g) / 4;
@@ -266,53 +442,79 @@ export function WaveformDock({
       ctx.fillText(formatAxisNum(val), 4, y + 3.5);
     }
 
-    // X ticks (start, mid, end sample timestamps)
-    const loIdx = Math.max(0, Math.floor(viewStart));
-    const hiIdx = Math.min(samples.length - 1, Math.ceil(viewEnd));
-    const span = Math.max(1e-6, viewEnd - viewStart);
-    ctx.fillText(`#${loIdx + 1} (${formatClock(samples[loIdx].ts)})`, leftPad, h - 4);
-    if (hiIdx > loIdx) {
-      const endText = `#${hiIdx + 1} (${formatClock(samples[hiIdx].ts)})`;
-      const tw = ctx.measureText(endText).width;
-      ctx.fillText(endText, Math.max(leftPad + 120, leftPad + plotW - tw), h - 4);
-    }
-
     // Clip curves cleanly inside plot box
     ctx.save();
     ctx.beginPath();
     ctx.rect(leftPad, topPad, plotW, plotH);
     ctx.clip();
 
-    const showDots = viewEnd - viewStart <= 75;
-    visibleNames.forEach((name) => {
-      const colorIdx = Math.max(0, allNames.indexOf(name));
-      const color = PLOT_COLORS[colorIdx % PLOT_COLORS.length];
+    // Stagger constant/flat curves across distinct vertical lanes in independent mode so none vanish behind another.
+    const flatLaneFrac = new Map<string, number>();
+    if (scaleMode === "independent") {
+      const flatNames = activeVisibleNames.filter((n) => windowSeries.get(n)?.isFlat);
+      if (flatNames.length > 1) {
+        flatNames.forEach((n, idx) => {
+          flatLaneFrac.set(n, 0.18 + ((idx + 0.5) / flatNames.length) * 0.64);
+        });
+      }
+    }
+
+    const computeY = (name: string, val: number) => {
+      const flatFrac = flatLaneFrac.get(name);
+      if (flatFrac !== undefined) {
+        return topPad + plotH * flatFrac;
+      }
       const range = channelRanges.get(name) ?? primaryRange;
       const yr = Math.max(1e-9, range.max - range.min);
-      const pts = collectChannelPoints(samples, loIdx, hiIdx, name);
-      if (pts.length === 0) return;
+      return topPad + plotH * (1 - (val - range.min) / yr);
+    };
 
+    // Draw hovered channel last on top so overlapping proportional series remain easy to inspect.
+    const drawOrder = hoveredChannel
+      ? [...activeVisibleNames.filter((n) => n !== hoveredChannel), ...(activeVisibleNames.includes(hoveredChannel) ? [hoveredChannel] : [])]
+      : activeVisibleNames;
+
+    const rightTags: { name: string; color: string; y: number; text: string }[] = [];
+    drawOrder.forEach((name) => {
+      const entry = windowSeries.get(name);
+      if (!entry || entry.pts.length === 0) return;
+      const colorIdx = Math.max(0, allNames.indexOf(name));
+      const color = PLOT_COLORS[colorIdx % PLOT_COLORS.length];
+      const isSpot = hoveredChannel === name;
+      const dim = hoveredChannel !== null && !isSpot;
+
+      ctx.save();
+      ctx.globalAlpha = dim ? 0.2 : 1;
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
-      ctx.lineWidth = 1.75;
+      ctx.lineWidth = isSpot ? 2.6 : 1.75;
       ctx.beginPath();
-      pts.forEach((pt, idx) => {
+      let lastY = topPad + plotH * 0.5;
+      entry.pts.forEach((pt, idx) => {
         const x = leftPad + ((pt.index - viewStart) / span) * plotW;
-        const y = topPad + plotH * (1 - (pt.value - range.min) / yr);
+        const y = computeY(name, pt.value);
+        lastY = y;
         if (idx === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
       ctx.stroke();
 
-      if (showDots || pts.length === 1) {
-        for (const pt of pts) {
+      if (showDots || entry.pts.length === 1) {
+        for (const pt of entry.pts) {
           const x = leftPad + ((pt.index - viewStart) / span) * plotW;
-          const y = topPad + plotH * (1 - (pt.value - range.min) / yr);
+          const y = computeY(name, pt.value);
           ctx.beginPath();
-          ctx.arc(x, y, pts.length === 1 ? 3.5 : 2.3, 0, Math.PI * 2);
+          ctx.arc(x, y, entry.pts.length === 1 ? 3.5 : 2.3, 0, Math.PI * 2);
           ctx.fill();
         }
       }
+      rightTags.push({
+        name,
+        color,
+        y: lastY,
+        text: `${name}=${formatAxisNum(entry.pts[entry.pts.length - 1].value)}`,
+      });
+      ctx.restore();
     });
 
     // Hover crosshair & highlighted points
@@ -326,17 +528,15 @@ export function WaveformDock({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      for (const name of visibleNames) {
-        const val = samples[hoverIdx]?.values[name];
+      for (const name of activeVisibleNames) {
+        const val = plotSamples[hoverIdx]?.values[name];
         if (val === undefined || !Number.isFinite(val)) continue;
         const colorIdx = Math.max(0, allNames.indexOf(name));
         const color = PLOT_COLORS[colorIdx % PLOT_COLORS.length];
-        const range = channelRanges.get(name) ?? primaryRange;
-        const yr = Math.max(1e-9, range.max - range.min);
-        const cy = topPad + plotH * (1 - (val - range.min) / yr);
+        const cy = computeY(name, val);
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+        ctx.arc(cx, cy, hoveredChannel === name ? 5 : 3.8, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -357,10 +557,25 @@ export function WaveformDock({
     }
 
     ctx.restore();
-  }, [samples, allNames, visibleNames, viewStart, viewEnd, channelRanges, hoverIdx, dragRect, scaleMode]);
+
+    // Draw de-overlapped right-edge channel labels outside plot clip box so every active curve stays visible.
+    rightTags.sort((a, b) => a.y - b.y);
+    let prevLabelY = topPad + 6;
+    ctx.font = "600 10px monospace";
+    for (const tag of rightTags) {
+      const clampedY = Math.min(topPad + plotH - 4, Math.max(prevLabelY, tag.y + 3));
+      prevLabelY = clampedY + 12;
+      const dim = hoveredChannel !== null && hoveredChannel !== tag.name;
+      ctx.save();
+      ctx.globalAlpha = dim ? 0.3 : 1;
+      ctx.fillStyle = tag.color;
+      ctx.fillText(tag.text, leftPad + plotW + 6, clampedY, Math.max(24, rightPad - 8));
+      ctx.restore();
+    }
+  }, [plotSamples, allNames, visibleNames, activeVisibleNames, windowSeries, primaryName, hoveredChannel, viewStart, viewEnd, channelRanges, hoverIdx, dragRect, scaleMode, stackedHeight]);
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (samples.length < 2 || e.button > 2) return;
+    if (plotSamples.length < 2 || e.button > 2) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -404,17 +619,12 @@ export function WaveformDock({
         const span = Math.max(3, st.baseEnd - st.baseStart);
         const shiftIdx = -(dx / Math.max(1, plotW)) * span;
         const next = clampViewWindow(
-          samples.length,
+          plotSamples.length,
           st.baseStart + shiftIdx,
           st.baseEnd + shiftIdx,
           3
         );
-        setPaused((p) => {
-          if (!p) setPausedAtCount(samples.length);
-          return true;
-        });
-        setFollowLive(false);
-        setXRange(next);
+        enterPause(next);
 
         if (st.baseYRange && scaleMode === "shared") {
           const dy = y - st.startY;
@@ -426,10 +636,10 @@ export function WaveformDock({
       return;
     }
 
-    if (samples.length >= 2 && x >= leftPad && x <= leftPad + plotW) {
+    if (plotSamples.length >= 2 && x >= leftPad && x <= leftPad + plotW) {
       const frac = (x - leftPad) / Math.max(1, plotW);
       const idx = Math.round(viewStart + frac * (viewEnd - viewStart));
-      setHoverIdx(Math.max(0, Math.min(samples.length - 1, idx)));
+      setHoverIdx(Math.max(0, Math.min(plotSamples.length - 1, idx)));
     } else {
       setHoverIdx(null);
     }
@@ -454,17 +664,12 @@ export function WaveformDock({
     const span = st.baseEnd - st.baseStart;
     if (dx >= 8 && span > 0) {
       const next = clampViewWindow(
-        samples.length,
+        plotSamples.length,
         st.baseStart + x1 * span,
         st.baseStart + x2 * span,
         3
       );
-      setPaused((p) => {
-        if (!p) setPausedAtCount(samples.length);
-        return true;
-      });
-      setFollowLive(false);
-      setXRange(next);
+      enterPause(next);
     }
 
     if (st.baseYRange && scaleMode === "shared" && dx >= 18 && dy >= 28) {
@@ -477,7 +682,7 @@ export function WaveformDock({
   };
 
   const exportCsv = () => {
-    const csv = telemetryToCsv(samples);
+    const csv = telemetryToCsv(plotSamples);
     if (!csv) return;
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -488,7 +693,7 @@ export function WaveformDock({
     URL.revokeObjectURL(url);
   };
 
-  const hoverSample = hoverIdx !== null ? samples[hoverIdx] : null;
+  const hoverSample = hoverIdx !== null ? plotSamples[hoverIdx] : null;
 
   return (
     <section className="wave-dock" aria-label="实时波形绘图">
@@ -498,10 +703,11 @@ export function WaveformDock({
             <span className={`dot ${paused ? "warn" : "ok"}`} />
             {paused
               ? `冻结看图${pendingNewCount > 0 ? ` · 后台+${pendingNewCount}` : ""}`
-              : `实时 (${samples.length} 点)`}
+              : `实时 (${plotSamples.length} 点)`}
           </span>
-          {stats.slice(0, 12).map((s, idx) => {
+          {displayStats.map((s, idx) => {
             const hidden = hiddenChannels.has(s.name);
+            const inWin = windowSeries.has(s.name);
             const hVal = hoverSample?.values[s.name];
             const dispVal = hVal !== undefined && Number.isFinite(hVal) ? hVal : s.last;
             return (
@@ -509,9 +715,11 @@ export function WaveformDock({
                 key={s.name}
                 type="button"
                 className={`wave-chip mono ${hidden ? "is-hidden" : ""}`}
-                title="单击显/隐通道 · Alt+单击/双击单独隔离该曲线"
+                style={{ opacity: !hidden && !inWin ? 0.55 : undefined }}
+                title="悬停高亮对应曲线 · 单击显/隐通道 · Alt+单击单独隔离"
+                onMouseEnter={() => setHoveredChannel(s.name)}
+                onMouseLeave={() => setHoveredChannel((cur) => (cur === s.name ? null : cur))}
                 onClick={(e) => toggleChannel(s.name, e.altKey)}
-                onDoubleClick={() => toggleChannel(s.name, true)}
               >
                 <span
                   className="wave-swatch"
@@ -520,9 +728,20 @@ export function WaveformDock({
                 />
                 <span>{s.name}:</span>
                 <strong>{formatAxisNum(dispVal)}</strong>
+                {!hidden && !inWin && <span className="hint-line">无窗口点</span>}
               </button>
             );
           })}
+          {hiddenChannels.size > 0 && (
+            <button
+              type="button"
+              className="btn xs"
+              onClick={() => setHiddenChannels(new Set())}
+              title="恢复显示所有隐藏的波形通道"
+            >
+              全显 ({allNames.length})
+            </button>
+          )}
         </div>
 
         <div className="toolbar-row">
@@ -547,18 +766,29 @@ export function WaveformDock({
             </button>
           </div>
 
-          <button
-            type="button"
-            className="btn xs"
-            aria-pressed={scaleMode === "independent"}
-            onClick={() => {
-              setScaleMode((m) => (m === "independent" ? "shared" : "independent"));
-              setYRange(null);
-            }}
-            title="切换每条曲线独立满屏自适应 vs 全通道共享同一Y轴"
-          >
-            {scaleMode === "independent" ? "独立自适应" : "共享Y轴"}
-          </button>
+          <div className="tablist" role="group" aria-label="多通道Y轴视图模式">
+            {(
+              [
+                ["independent", "叠加", "每条曲线独立满屏自适应，平直线自动错开显示"],
+                ["stacked", "分轨", "每个通道单独占一条水平示波器轨道，互不遮挡"],
+                ["shared", "共享Y轴", "所有通道使用相同工程量纲Y轴"],
+              ] as const
+            ).map(([k, lbl, tip]) => (
+              <button
+                key={k}
+                type="button"
+                className="btn xs"
+                aria-pressed={scaleMode === k}
+                onClick={() => {
+                  setScaleMode(k);
+                  setYRange(null);
+                }}
+                title={tip}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
 
           <select
             className="compact-select xs"
@@ -608,7 +838,7 @@ export function WaveformDock({
           <button
             type="button"
             className="btn xs"
-            disabled={samples.length === 0}
+            disabled={plotSamples.length === 0}
             onClick={exportCsv}
           >
             导出 CSV
@@ -630,19 +860,22 @@ export function WaveformDock({
       </div>
 
       <figure className="wave-figure">
-        <canvas
-          ref={canvasRef}
-          className={`wave-canvas ${dragTool === "pan" ? "mode-pan" : "mode-zoom"}`}
-          aria-label="实时多通道数值波形画布"
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerLeave={() => {
-            if (!dragRef.current) setHoverIdx(null);
-          }}
-          onDoubleClick={resetAutoFit}
-          onContextMenu={(e) => e.preventDefault()}
-        />
+        <div className="wave-canvas-scroll">
+          <canvas
+            ref={canvasRef}
+            className={`wave-canvas ${dragTool === "pan" ? "mode-pan" : "mode-zoom"}`}
+            style={{ height: `${stackedHeight}px` }}
+            aria-label="实时多通道数值波形画布"
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerLeave={() => {
+              if (!dragRef.current) setHoverIdx(null);
+            }}
+            onDoubleClick={resetAutoFit}
+            onContextMenu={(e) => e.preventDefault()}
+          />
+        </div>
         <div className="wave-readout mono">
           <span>
             {hoverSample
@@ -651,15 +884,20 @@ export function WaveformDock({
                 )
                   .map(([k, v]) => `${k}=${formatAxisNum(v)}`)
                   .join("  ")}`
-              : "滚轮缩放X（Alt+滚轮缩放Y / Shift+滚轮平移） · 左键框选或平移 · 双击复位 · 单击图例隐/显"}
+              : "滚轮缩放X（Shift+滚轮平移） · 左键框选/平移 · 悬停图例芯片高亮单条曲线 · 双击复位"}
           </span>
           <span>
-            Y模式: {scaleMode === "independent" ? "独立归一化（左轴为首条可见通道）" : "共享工程量纲"}
+            视图:{" "}
+            {scaleMode === "stacked"
+              ? `分轨 (${activeVisibleNames.length} 轨)`
+              : scaleMode === "independent"
+                ? `叠加自适应 (左轴: ${primaryName || "-"})`
+                : "共享工程量纲"}
           </span>
         </div>
       </figure>
 
-      {showTable && stats.length > 0 && (
+      {showTable && displayStats.length > 0 && (
         <table className="wave-stats-table mono">
           <caption className="visually-hidden">遥测通道实时统计数值表</caption>
           <thead>
@@ -672,7 +910,7 @@ export function WaveformDock({
             </tr>
           </thead>
           <tbody>
-            {stats.map((s) => (
+            {displayStats.map((s) => (
               <tr key={s.name}>
                 <td>{s.name}</td>
                 <td>{s.count}</td>

@@ -60,15 +60,15 @@ args = ["--mcp"]
 | 工具名 | 作用 | 主要参数 |
 | :--- | :--- | :--- |
 | `build_firmware` | 执行固件编译（Keil / CMake / cbuild / IAR / Cargo / custom），返回结构化错误/警告与内存增量 | `project_path`, `toolchain`, `target_name`, `uv4_path`, `custom_build_cmd`, `rebuild`, `timeout_secs` |
-| `flash_and_run` | 烧录 `.hex/.axf/.elf/.bin`，自动解析 RTT 地址、推进 Epoch、复位运行并挂载 RTT | `firmware_path`, `elf_path`, `map_path`, `base_addr`, `rtt_address`, `device`, `probe_backend`, `force` 等 |
+| `flash_and_run` | 烧录 `.hex/.axf/.elf/.bin`，自动解析 RTT 地址、清理旧魔数并等待 Bootloader 跳转初始化后挂载 RTT，推进 Epoch | `firmware_path`, `elf_path`, `map_path`, `base_addr`, `rtt_address`, `device`, `probe_backend`, `force` 等 |
 
 ### 四、日志交互、断言与会话管理（10 个）
 | 工具名 | 作用 | 主要参数 |
 | :--- | :--- | :--- |
-| `send_input` | 向 RTT Down 通道或 UART TX 发送文本或 HEX 字节流 | `target`* (`rtt` / `uart`), `channel`, `text`, `hex`, `line_ending` |
-| `read_logs` | 按游标正序/尾部读取日志（超出 4000 行内存环自动回读磁盘 JSONL） | `after`, `limit`, `tail`, `epoch`, `source`, `channel`, `contains`, `raw`, `compact` |
+| `send_input` | 向 RTT Down 通道或 UART TX 发送文本或 HEX 字节流（写入带 `direction: "tx"` 的交互日志） | `target`* (`rtt` / `uart`), `channel`, `text`, `hex`, `line_ending` |
+| `read_logs` | 按游标正序/尾部读取日志（超出 4000 行内存环自动回读磁盘 JSONL，`compact=1` 带 `[#id UART TX]`/`RX` 标签） | `after`, `limit`, `tail`, `epoch`, `source`, `channel`, `contains`, `raw`, `compact` |
 | `wait_for_log` | 阻塞等待新日志匹配字符串或正则，超时返回最近日志 | `pattern`*, `regex`, `after`, `source`, `epoch`, `timeout_ms` |
-| `expect_logs` | HIL 时序断言：按序等待期望模式，命中 `fail_patterns` 立刻中止，超时自动抓死机现场 | `pattern`, `patterns`, `fail_patterns`, `regex`, `after`, `source`, `epoch`, `timeout_ms`, `on_timeout_diagnose` |
+| `expect_logs` | HIL 时序断言：按序等待期望模式（`source="UART"/"RTT"` 仅匹配设备 `RX` 行不误触上位机 `TX` 回显），命中 `fail_patterns` 立刻中止，超时自动抓死机现场 | `pattern`, `patterns`, `fail_patterns`, `regex`, `after`, `source`, `epoch`, `timeout_ms`, `on_timeout_diagnose` |
 | `summarize_logs` | 归一聚类高频重复日志模板，统计报错/警告条数，节省上下文 Token | `epoch`, `source`, `limit` |
 | `compare_epochs` | 对比两个 Epoch 间的日志模板新增/消退与数量变化（适合改代码前后回归） | `epoch_a`*, `epoch_b`*, `source` |
 | `snapshot` | 一次聚合当前连接状态、最新日志摘要、Flash/RAM 统计与在线诊断结论 | `tail` |

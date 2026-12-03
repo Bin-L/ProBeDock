@@ -18,6 +18,11 @@
   --err: light-dark(#b91c1c, #f87171);
   --info: light-dark(#0369a1, #38bdf8);
   --purple: light-dark(#6d28d9, #a78bfa);
+  --tx-fg: light-dark(#6d28d9, #c084fc);
+  --tx-bg: color-mix(in srgb, light-dark(#6d28d9, #c084fc) 15%, transparent);
+  --tx-row-bg: color-mix(in srgb, light-dark(#6d28d9, #c084fc) 7%, transparent);
+  --rx-fg: light-dark(#047857, #34d399);
+  --rx-bg: color-mix(in srgb, light-dark(#047857, #34d399) 14%, transparent);
   --scroll-track: light-dark(#e5e9ef, #10161e);
   --scroll-thumb: light-dark(#94a3b8, #3b4b63);
   --font-ui: "Inter", "Segoe UI", "Microsoft YaHei UI", sans-serif;
@@ -856,12 +861,15 @@ textarea:focus-visible {
   align-items: baseline;
   gap: 8px;
   padding: 1px 10px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 20px;
 }
 
 .log-row:hover {
   background: color-mix(in srgb, var(--text-main) 5%, transparent);
+}
+
+.log-row.is-tx {
+  background: var(--tx-row-bg);
+  box-shadow: inset 3px 0 0 var(--tx-fg);
 }
 
 .log-row.is-err {
@@ -902,6 +910,14 @@ textarea:focus-visible {
   user-select: none;
 }
 
+.row-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  user-select: none;
+}
+
 .src-badge {
   display: inline-block;
   padding: 0 5px;
@@ -910,6 +926,27 @@ textarea:focus-visible {
   font-weight: 650;
   white-space: nowrap;
   user-select: none;
+}
+
+.dir-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.dir-badge.tx {
+  color: var(--tx-fg);
+  background: var(--tx-bg);
+}
+
+.dir-badge.rx {
+  color: var(--rx-fg);
+  background: var(--rx-bg);
 }
 
 .src-badge.rtt {
@@ -923,8 +960,8 @@ textarea:focus-visible {
 }
 
 .src-badge.sys {
-  color: var(--purple);
-  background: color-mix(in srgb, var(--purple) 16%, transparent);
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
 }
 
 .src-badge.swo {
@@ -1205,12 +1242,19 @@ textarea:focus-visible {
   gap: 4px;
 }
 
+.wave-canvas-scroll {
+  max-height: 360px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+}
+
 .wave-canvas {
   width: 100%;
   height: 188px;
   display: block;
-  border-radius: 6px;
-  border: 1px solid var(--border);
   background: var(--bg-app);
   touch-action: none;
   user-select: none;

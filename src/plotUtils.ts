@@ -180,28 +180,42 @@ export function collectChannelPoints(
   if (samples.length === 0) return [];
   const lo = Math.max(0, startIdx);
   const hi = Math.min(samples.length - 1, endIdx);
-  const pts: ChannelPoint[] = [];
 
+  let before: ChannelPoint | null = null;
   for (let i = lo - 1; i >= 0; i--) {
     const v = samples[i].values[name];
     if (v !== undefined && Number.isFinite(v)) {
-      pts.push({ index: i, value: v });
+      before = { index: i, value: v };
       break;
     }
   }
+
+  const inWindow: ChannelPoint[] = [];
   for (let i = lo; i <= hi; i++) {
     const v = samples[i].values[name];
     if (v !== undefined && Number.isFinite(v)) {
-      pts.push({ index: i, value: v });
+      inWindow.push({ index: i, value: v });
     }
   }
+
+  let after: ChannelPoint | null = null;
   for (let i = hi + 1; i < samples.length; i++) {
     const v = samples[i].values[name];
     if (v !== undefined && Number.isFinite(v)) {
-      pts.push({ index: i, value: v });
+      after = { index: i, value: v };
       break;
     }
   }
+
+  // Only draw a viewport trace if there are points inside [lo, hi], OR both neighbors bridge across it.
+  if (inWindow.length === 0 && (!before || !after)) {
+    return [];
+  }
+
+  const pts: ChannelPoint[] = [];
+  if (before) pts.push(before);
+  pts.push(...inWindow);
+  if (after) pts.push(after);
   return pts;
 }
 
@@ -249,8 +263,11 @@ export function summarizeTelemetrySeries(
   samples: TelemetrySample[]
 ): SeriesSummary[] {
   const map = new Map<string, SeriesSummary>();
-  for (const s of samples) {
-    for (const [k, v] of Object.entries(s.values)) {
+  for (let i = 0; i < samples.length; i++) {
+    const vals = samples[i].values;
+    for (const k in vals) {
+      if (!Object.prototype.hasOwnProperty.call(vals, k)) continue;
+      const v = vals[k];
       const cur = map.get(k);
       if (!cur) {
         map.set(k, { name: k, count: 1, last: v, min: v, max: v });

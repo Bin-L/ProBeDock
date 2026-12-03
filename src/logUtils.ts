@@ -1,4 +1,4 @@
-import type { Row, Source } from "./types";
+import type { Direction, Row, Source } from "./types";
 
 export type ViewMode = "split" | "unified" | "rtt" | "uart";
 export type TimeMode = "abs" | "delta" | "both";
@@ -191,6 +191,59 @@ export function buildMatcher(
   return { ok: true, test: (t) => t.toLowerCase().includes(needle) };
 }
 
+const TX_PREFIX_RE = /^\s*TX\s+(?:UART|RTT(?:#\d+)?)\s*(?:\(\d+B\))?:?\s*/i;
+const TX_UART_RE = /^\s*TX\s+UART(?:\s|\(|:)/i;
+const TX_RTT_RE = /^\s*TX\s+RTT(?:#\d+)?(?:\s|\(|:)/i;
+
+export function rowDirection(r: Row): Direction | null {
+  if (r.direction === "tx" || r.direction === "rx") {
+    return r.direction;
+  }
+  if (r.source === "SYS" && TX_PREFIX_RE.test(r.text)) {
+    return "tx";
+  }
+  if (r.source === "RTT" || r.source === "UART" || r.source === "SWO") {
+    return "rx";
+  }
+  return null;
+}
+
+export function rowTransport(r: Row): Source {
+  if (r.source === "SYS" && rowDirection(r) === "tx") {
+    const chUpper = r.channel_name?.toUpperCase() ?? "";
+    if (chUpper === "UART" || TX_UART_RE.test(r.text)) {
+      return "UART";
+    }
+    if (chUpper.startsWith("RTT") || TX_RTT_RE.test(r.text)) {
+      return "RTT";
+    }
+  }
+  return r.source;
+}
+
+export function formatRowBadgeLabel(r: Row): string {
+  const transport = rowTransport(r);
+  if (transport === "RTT" && r.channel !== undefined) {
+    return `RTT#${r.channel}`;
+  }
+  return transport;
+}
+
+export function formatRowDisplayText(r: Row, textOverride?: string): string {
+  const raw = textOverride ?? r.text;
+  if (rowDirection(r) === "tx") {
+    return raw.replace(TX_PREFIX_RE, "");
+  }
+  return raw;
+}
+
+export function formatLogCopyLine(r: Row): string {
+  const badge = formatRowBadgeLabel(r);
+  const dir = rowDirection(r);
+  const tag = dir ? `${badge} ${dir.toUpperCase()}` : badge;
+  return `[${formatClock(r.ts)}] [${tag}] ${formatRowDisplayText(r)}`;
+}
+
 export function filterRows(
   rows: Row[],
   opts: LogFilterOptions
@@ -208,7 +261,8 @@ export function filterRows(
 
   const hasTextFilter = Boolean((opts.query ?? "").trim() || excPattern);
   const filtered = rows.filter((r) => {
-    if (opts.sourceFilter && opts.sourceFilter !== "ALL" && r.source !== opts.sourceFilter) {
+    const transport = rowTransport(r);
+    if (opts.sourceFilter && opts.sourceFilter !== "ALL" && transport !== opts.sourceFilter) {
       if (!(opts.keepEpochBanners && isEpochBanner(r) && !hasTextFilter)) {
         return false;
       }
@@ -216,7 +270,7 @@ export function filterRows(
     if (targetEpoch !== null && (r.epoch ?? 1) !== targetEpoch) {
       return false;
     }
-    if (targetChannel !== null && r.source === "RTT" && r.channel !== targetChannel) {
+    if (targetChannel !== null && transport === "RTT" && r.channel !== targetChannel) {
       return false;
     }
     if (isEpochBanner(r) && opts.keepEpochBanners && !hasTextFilter && opts.severity === "ALL") {

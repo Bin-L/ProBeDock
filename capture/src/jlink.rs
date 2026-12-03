@@ -539,6 +539,31 @@ impl DllApi {
         ))
     }
 
+    fn clear_rtt_magic_if_present(&self, block_addr: Option<u32>) {
+        let Some(addr) = block_addr else { return };
+        if let Ok(bytes) = self.read_mem_bytes(addr, 16) {
+            if bytes.starts_with(b"SEGGER RTT") {
+                let zeros = [0u8; 16];
+                let _ = self.write_mem_with_width(addr, &zeros, 1);
+            }
+        }
+    }
+
+    fn wait_rtt_magic_ready(&self, block_addr: Option<u32>, timeout: Duration) {
+        let Some(addr) = block_addr else { return };
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(bytes) = self.read_mem_bytes(addr, 24) {
+                if bytes.len() >= 24 && bytes.starts_with(b"SEGGER RTT") {
+                    // Let app_init() finish SEGGER_RTT_ConfigUpBuffer(1..) right after SEGGER_RTT_Init().
+                    thread::sleep(Duration::from_millis(60));
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     fn start_rtt(&self, block_addr: Option<u32>) -> Result<(Vec<RttChannelInfo>, Vec<RttChannelInfo>), String> {
         let _ = unsafe { (self.rtt_control)(RTT_CMD_STOP, std::ptr::null_mut()) };
         let mut start_cfg = RawRttStart {
@@ -2121,6 +2146,8 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                             st.consecutive_errors = 0;
                             st.rtt_scan_attempts = 0;
                             if !halt {
+                                let reset_rtt = st.active_params.as_ref().and_then(|p| p.rtt_address);
+                                api.clear_rtt_magic_if_present(reset_rtt);
                                 unsafe {
                                     (api.go)();
                                 }
@@ -2128,6 +2155,10 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                                     text: format!("=== TARGET RESET ({reset_mode}) & RUN ==="),
                                 });
                                 if let Some(params) = st.active_params.as_ref() {
+                                    api.wait_rtt_magic_ready(
+                                        params.rtt_address,
+                                        Duration::from_millis(1600),
+                                    );
                                     match api.start_rtt(params.rtt_address) {
                                         Ok((up, down)) => {
                                             st.rtt_active = true;
@@ -2505,18 +2536,23 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                         (written, false)
                     };
 
-                    // Reset (halted at vector), reset-go, and attach RTT using exact _SEGGER_RTT addr when known.
+                    // Reset (halted at vector), clear stale pre-reset RTT magic so Bootloader->APP
+                    // re-initializes it cleanly before attach, reset-go, then attach RTT.
                     unsafe {
                         (api.set_reset_delay)(10);
                         let rc = (api.reset)();
                         if rc < 0 {
                             return Err(format!("烧录后复位失败 (code {rc})"));
                         }
+                    }
+                    api.clear_rtt_magic_if_present(resolved_rtt);
+                    unsafe {
                         (api.go)();
                     }
                     st.consecutive_errors = 0;
                     st.rtt_scan_attempts = 0;
 
+                    api.wait_rtt_magic_ready(resolved_rtt, Duration::from_millis(1600));
                     let mut rtt_attached = false;
                     match api.start_rtt(resolved_rtt) {
                         Ok((up, down)) => {

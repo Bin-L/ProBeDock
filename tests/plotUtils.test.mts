@@ -97,6 +97,19 @@ describe("plotUtils", () => {
       ]
     );
 
+    // Bridging across a narrow gap [3..3] keeps before+after, whereas an off-screen orphan returns []
+    assert.deepEqual(
+      collectChannelPoints(sparse, 3, 3, "temp").map((p) => p.index),
+      [2, 4]
+    );
+    const withOneShot = [
+      { id: 1, ts: 100, values: { tick: 994, sin: 0 } },
+      { id: 2, ts: 200, values: { sin: 0.5 } },
+      { id: 3, ts: 300, values: { sin: 1.0 } },
+      { id: 4, ts: 400, values: { sin: 0.5 } },
+    ];
+    assert.deepEqual(collectChannelPoints(withOneShot, 1, 3, "tick"), []);
+
     assert.equal(formatAxisNum(168000000), "168.00M");
     assert.equal(formatAxisNum(3298.4), "3298.4");
     assert.deepEqual(clampViewWindow(100, -5, 1, 4), [0, 4]);

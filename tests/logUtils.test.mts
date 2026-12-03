@@ -5,9 +5,14 @@ import {
   filterRows,
   findMatchIndices,
   formatDeltaMs,
+  formatLogCopyLine,
+  formatRowBadgeLabel,
+  formatRowDisplayText,
   isEpochBanner,
   levelOf,
   parseAnsiSegments,
+  rowDirection,
+  rowTransport,
 } from "../src/logUtils.ts";
 import type { Row } from "../src/types.ts";
 
@@ -69,4 +74,35 @@ test("filterRows and findMatchIndices support regex, exclude, and epoch banners"
   assert.equal(hiddenBlank.rows.some((r) => r.id === 6), false);
   const shownBlank = filterRows(blankRows, { hideEmpty: false, severity: "ALL" });
   assert.equal(shownBlank.rows.some((r) => r.id === 6), true);
+});
+
+test("TX/RX metadata and split pane transport filtering keep TX in matching UART/RTT panes", () => {
+  const rows: Row[] = [
+    { id: 1, ts: 1000, epoch: 1, source: "SYS", text: "=== EPOCH 1 ===" },
+    { id: 2, ts: 1010, epoch: 1, source: "SYS", direction: "tx", channel_name: "UART", text: "TX UART: HEX F4 00 00 00 00 00 00 C8  | ........" },
+    { id: 3, ts: 1015, epoch: 1, source: "UART", direction: "rx", text: "HEX F4 01 09 00 00 00 00 33  | .......3" },
+    { id: 4, ts: 1020, epoch: 1, source: "SYS", text: "TX RTT#0 (5B): help" },
+    { id: 5, ts: 1025, epoch: 1, source: "RTT", channel: 0, text: "ready" },
+    { id: 6, ts: 1030, epoch: 1, source: "SYS", text: "J-Link connected" },
+  ];
+
+  assert.equal(rowDirection(rows[1]), "tx");
+  assert.equal(rowDirection(rows[2]), "rx");
+  assert.equal(rowDirection(rows[3]), "tx");
+  assert.equal(rowDirection(rows[4]), "rx");
+  assert.equal(rowDirection(rows[5]), null);
+
+  assert.equal(rowTransport(rows[1]), "UART");
+  assert.equal(rowTransport(rows[3]), "RTT");
+  assert.equal(formatRowBadgeLabel(rows[1]), "UART");
+  assert.equal(formatRowDisplayText(rows[1]), "HEX F4 00 00 00 00 00 00 C8  | ........");
+  assert.equal(formatRowDisplayText(rows[3]), "help");
+  assert.match(formatLogCopyLine(rows[1]), /^\[.*\] \[UART TX\] HEX F4 00/);
+  assert.match(formatLogCopyLine(rows[2]), /^\[.*\] \[UART RX\] HEX F4 01/);
+
+  const uartPane = filterRows(rows, { sourceFilter: "UART", severity: "ALL", keepEpochBanners: true });
+  assert.deepEqual(uartPane.rows.map((r) => r.id), [1, 2, 3]);
+
+  const rttPane = filterRows(rows, { sourceFilter: "RTT", severity: "ALL", keepEpochBanners: true });
+  assert.deepEqual(rttPane.rows.map((r) => r.id), [1, 4, 5]);
 });

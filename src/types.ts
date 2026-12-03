@@ -1,10 +1,12 @@
 export type Source = "RTT" | "UART" | "SYS" | "SWO";
+export type Direction = "tx" | "rx";
 
 export interface Row {
   id: number;
   ts: number;
   epoch?: number;
   source: Source;
+  direction?: Direction;
   channel?: number;
   channel_name?: string;
   text: string;

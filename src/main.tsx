@@ -8,9 +8,14 @@ import {
   findMatchIndices,
   formatClock,
   formatDeltaMs,
+  formatLogCopyLine,
+  formatRowBadgeLabel,
+  formatRowDisplayText,
   isEpochBanner,
   levelOf,
   parseAnsiSegments,
+  rowDirection,
+  rowTransport,
   type MacroChip,
   type TimeMode,
   type ViewMode,
@@ -75,6 +80,7 @@ const DEMO_SAMPLE: [Row["source"], string][] = [
   ["UART", "USART1 initialized @ 115200 8N1 (DTR=1, RTS=0)"],
   ["RTT", "clock: SYSCLK=168000000 Hz · HCLK=168000000 Hz"],
   ["RTT", "rtt: _SEGGER_RTT ch0 Terminal (1024 B · NO_BLOCK_SKIP)"],
+  ["SYS", "TX UART: AT"],
   ["UART", "\x1b[36mAT+VERSION -> v1.4.2-hil\x1b[0m"],
   ["RTT", "sensor: imu temp=36.4 C · loop=1000 us"],
   ["UART", "\x1b[33mWARN uart dma half-transfer watermark reached\x1b[0m"],
@@ -221,7 +227,115 @@ function buildAiCrashMarkdown(
   return lines.join("\n");
 }
 
-function LogStreamPane({
+function RowTagBadges({ row }: { row: Row }) {
+  const dir = rowDirection(row);
+  const srcLower = rowTransport(row).toLowerCase();
+  const srcLabel = formatRowBadgeLabel(row);
+  return (
+    <span className="row-tags">
+      <span className={`src-badge ${srcLower}`}>{srcLabel}</span>
+      {dir && (
+        <span
+          className={`dir-badge ${dir}`}
+          title={dir === "tx" ? "上位机发送给设备 (TX)" : "从设备接收 (RX)"}
+        >
+          {dir === "tx" ? "↗ 发送" : "↙ 接收"}
+        </span>
+      )}
+    </span>
+  );
+}
+
+const EMPTY_ROWS: Row[] = [];
+const EMPTY_FILTER_RESULT = { rows: EMPTY_ROWS, filterError: "" };
+const EMPTY_FIND = { indices: [] as number[], error: "" };
+const EMPTY_FIND_SET = new Set<number>();
+
+function estimateLogRowHeight(row: Row, wrapLines: boolean, msgCols: number): number {
+  if (isEpochBanner(row)) return 34;
+  if (!wrapLines) return 20;
+  const text = formatRowDisplayText(row);
+  if (!text) return 20;
+  let lines = 1;
+  if (text.length > msgCols || text.includes("\n")) {
+    const segs = text.split("\n");
+    lines = 0;
+    for (let i = 0; i < segs.length; i++) {
+      lines += Math.max(1, Math.ceil((segs[i].length || 1) / msgCols));
+    }
+  }
+  return lines * 18 + 2;
+}
+
+const MemoLogRow = React.memo(function MemoLogRow({
+  row,
+  prevTs,
+  timeMode,
+  ansiEnabled,
+  isFind,
+  isActiveFind,
+  registerNode,
+}: {
+  row: Row;
+  prevTs: number | null;
+  timeMode: TimeMode;
+  ansiEnabled: boolean;
+  isFind: boolean;
+  isActiveFind: boolean;
+  registerNode: (id: number, el: HTMLDivElement | null) => void;
+}) {
+  const refCb = useCallback(
+    (el: HTMLDivElement | null) => {
+      registerNode(row.id, el);
+    },
+    [registerNode, row.id]
+  );
+
+  if (isEpochBanner(row)) {
+    return (
+      <div ref={refCb} data-row-id={row.id} className="epoch-divider">
+        <span>{formatClock(row.ts)}</span>
+        <span>{row.text}</span>
+      </div>
+    );
+  }
+
+  const dir = rowDirection(row);
+  const sev = levelOf(row);
+  const rowCls = [
+    "log-row",
+    dir === "tx" ? "is-tx" : dir === "rx" ? "is-rx" : "",
+    sev === "ERROR" ? "is-err" : sev === "WARN" ? "is-warn" : "",
+    isFind ? "is-find" : "",
+    isActiveFind ? "is-find-active" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const deltaStr = formatDeltaMs(row.ts, prevTs);
+  const timeLabel =
+    timeMode === "abs"
+      ? formatClock(row.ts)
+      : timeMode === "delta"
+        ? deltaStr
+        : `${formatClock(row.ts)} (${deltaStr})`;
+  const displayText =
+    ansiEnabled && row.raw
+      ? formatRowDisplayText(row, row.raw)
+      : formatRowDisplayText(row);
+
+  return (
+    <div ref={refCb} data-row-id={row.id} className={rowCls}>
+      <span className="ts-col">{timeLabel}</span>
+      <RowTagBadges row={row} />
+      <span className="msg-col">
+        <AnsiText text={displayText} enabled={ansiEnabled} />
+      </span>
+    </div>
+  );
+});
+
+const LogStreamPane = React.memo(function LogStreamPane({
   title,
   badgeClass,
   rows,
@@ -229,6 +343,8 @@ function LogStreamPane({
   ansiEnabled,
   newestFirst,
   autoScroll,
+  autoScrollPulse = 0,
+  onResumeAutoScroll,
   activeFindRowId,
   findMatchSet,
   emptyHint,
@@ -242,6 +358,8 @@ function LogStreamPane({
   ansiEnabled: boolean;
   newestFirst: boolean;
   autoScroll: boolean;
+  autoScrollPulse?: number;
+  onResumeAutoScroll?: () => void;
   activeFindRowId: number | null;
   findMatchSet: Set<number>;
   emptyHint: string;
@@ -249,46 +367,238 @@ function LogStreamPane({
   wrapLines?: boolean;
 }) {
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const programmaticScrollRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
+  const heightCacheRef = useRef<Map<number, number>>(new Map());
+  const mountedNodesRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const [userScrolledAway, setUserScrolledAway] = useState(false);
+  const [viewportSize, setViewportSize] = useState({ w: 600, h: 420 });
+  const [scrollTopView, setScrollTopView] = useState(0);
+  const [measureVersion, setMeasureVersion] = useState(0);
+  const stickEdgeRef = useRef(autoScroll);
+  stickEdgeRef.current = autoScroll && !userScrolledAway;
+
+  const registerNode = useCallback((id: number, el: HTMLDivElement | null) => {
+    if (el) {
+      mountedNodesRef.current.set(id, el);
+    } else {
+      mountedNodesRef.current.delete(id);
+    }
+  }, []);
 
   const ordered = useMemo(
     () => (newestFirst ? [...rows].reverse() : rows),
     [rows, newestFirst]
   );
 
+  // Drop cached heights when switching wrap mode or clearing rows so stale measurements never linger.
+  useEffect(() => {
+    heightCacheRef.current.clear();
+  }, [wrapLines]);
+
+  const msgCols = Math.max(24, Math.floor((viewportSize.w - 245) / 7.25));
+
+  const { offsets, totalHeight } = useMemo(() => {
+    const n = ordered.length;
+    const arr = new Float64Array(n + 1);
+    const cache = heightCacheRef.current;
+    for (let i = 0; i < n; i++) {
+      const r = ordered[i];
+      const h = cache.get(r.id) ?? estimateLogRowHeight(r, wrapLines, msgCols);
+      arr[i + 1] = arr[i] + h;
+    }
+    return { offsets: arr, totalHeight: arr[n] };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ordered, wrapLines, msgCols, measureVersion]);
+
+  const orderedRef = useRef(ordered);
+  orderedRef.current = ordered;
+  const offsetsRef = useRef(offsets);
+  offsetsRef.current = offsets;
+  const viewportHRef = useRef(viewportSize.h);
+  viewportHRef.current = viewportSize.h;
+
+  const [startIdx, endIdx] = useMemo<[number, number]>(() => {
+    const n = ordered.length;
+    if (n === 0) return [0, -1];
+    const overscan = 320;
+    const sticking = autoScroll && !userScrolledAway;
+    let viewTop = Math.max(0, scrollTopView - overscan);
+    let viewBot = scrollTopView + viewportSize.h + overscan;
+    if (sticking) {
+      if (newestFirst) {
+        viewTop = 0;
+        viewBot = viewportSize.h + overscan;
+      } else {
+        viewTop = Math.max(0, totalHeight - viewportSize.h - overscan);
+        viewBot = totalHeight;
+      }
+    }
+
+    let lo = 0;
+    let hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (offsets[mid + 1] < viewTop) lo = mid + 1;
+      else hi = mid;
+    }
+    const start = lo;
+
+    let rLo = start;
+    let rHi = n - 1;
+    while (rLo < rHi) {
+      const mid = (rLo + rHi + 1) >>> 1;
+      if (offsets[mid] <= viewBot) rLo = mid;
+      else rHi = mid - 1;
+    }
+    const end = Math.min(n - 1, Math.max(start, rLo), start + 180);
+    return [start, end];
+  }, [ordered.length, offsets, totalHeight, scrollTopView, viewportSize.h, autoScroll, userScrolledAway, newestFirst]);
+
+  const latestRowId =
+    ordered.length === 0 ? 0 : ordered[newestFirst ? 0 : ordered.length - 1].id;
+  const firstRowId = ordered.length === 0 ? 0 : ordered[0].id;
+
+  const scrollToEdge = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    const targetTop = newestFirst ? 0 : el.scrollHeight;
+    el.scrollTop = targetTop;
+    requestAnimationFrame(() => {
+      if (scrollerRef.current) {
+        scrollerRef.current.scrollTop = newestFirst ? 0 : scrollerRef.current.scrollHeight;
+      }
+      requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    });
+  }, [newestFirst]);
+
+  useEffect(() => {
+    if (!autoScroll && scrollerRef.current) {
+      setScrollTopView(scrollerRef.current.scrollTop);
+    }
+  }, [autoScroll]);
+
   const checkStickiness = () => {
     const el = scrollerRef.current;
     if (!el) return;
-    if (newestFirst) {
-      setUserScrolledAway(el.scrollTop > 28);
-    } else {
-      const dist = el.scrollHeight - (el.scrollTop + el.clientHeight);
-      setUserScrolledAway(dist > 28);
+    if (programmaticScrollRef.current) return;
+    const topNow = el.scrollTop;
+    const away = newestFirst
+      ? topNow > 32
+      : el.scrollHeight - (topNow + el.clientHeight) > 32;
+    setUserScrolledAway(away);
+    if (scrollRafRef.current === null) {
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        if (scrollerRef.current) {
+          setScrollTopView(scrollerRef.current.scrollTop);
+        }
+      });
     }
   };
 
   useLayoutEffect(() => {
+    let changed = false;
+    const cache = heightCacheRef.current;
+    mountedNodesRef.current.forEach((node, id) => {
+      const h = node.offsetHeight;
+      if (h > 0 && cache.get(id) !== h) {
+        cache.set(id, h);
+        changed = true;
+      }
+    });
+    if (cache.size > 6000) {
+      const keep = new Set(ordered.map((r) => r.id));
+      for (const k of cache.keys()) {
+        if (!keep.has(k)) cache.delete(k);
+      }
+    }
+    if (changed) {
+      setMeasureVersion((v) => v + 1);
+    }
+    if (autoScroll && !userScrolledAway) {
+      scrollToEdge();
+    }
+  }, [ordered, startIdx, endIdx, latestRowId, firstRowId, autoScroll, userScrolledAway, scrollToEdge]);
+
+  useEffect(() => {
+    if (autoScrollPulse === 0) return;
+    setUserScrolledAway(false);
+    scrollToEdge();
+  }, [autoScrollPulse, scrollToEdge]);
+
+  useEffect(() => {
     const el = scrollerRef.current;
-    if (!el || !autoScroll || userScrolledAway) return;
-    el.scrollTop = newestFirst ? 0 : el.scrollHeight;
-  }, [ordered.length, autoScroll, userScrolledAway, newestFirst]);
+    if (!el) return;
+    setViewportSize({
+      w: Math.max(240, el.clientWidth),
+      h: Math.max(120, el.clientHeight),
+    });
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect) return;
+      const nw = Math.max(240, Math.round(rect.width));
+      const nh = Math.max(120, Math.round(rect.height));
+      setViewportSize((cur) =>
+        Math.abs(cur.w - nw) > 4 || Math.abs(cur.h - nh) > 4 ? { w: nw, h: nh } : cur
+      );
+      if (stickEdgeRef.current) {
+        scrollToEdge();
+      }
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+    };
+  }, [scrollToEdge]);
 
   useEffect(() => {
     if (activeFindRowId === null || !scrollerRef.current) return;
-    const hit = scrollerRef.current.querySelector<HTMLElement>(
-      `[data-row-id="${activeFindRowId}"]`
-    );
-    hit?.scrollIntoView({ block: "center" });
+    const idx = orderedRef.current.findIndex((r) => r.id === activeFindRowId);
+    if (idx >= 0) {
+      const target = Math.max(0, offsetsRef.current[idx] - viewportHRef.current * 0.4);
+      scrollerRef.current.scrollTop = target;
+      setScrollTopView(target);
+      requestAnimationFrame(() => {
+        const hit = scrollerRef.current?.querySelector<HTMLElement>(
+          `[data-row-id="${activeFindRowId}"]`
+        );
+        hit?.scrollIntoView({ block: "center" });
+      });
+    }
   }, [activeFindRowId]);
 
   const jumpToEdge = () => {
-    const el = scrollerRef.current;
-    if (!el) return;
     setUserScrolledAway(false);
-    el.scrollTop = newestFirst ? 0 : el.scrollHeight;
+    setScrollTopView(newestFirst ? 0 : totalHeight);
+    onResumeAutoScroll?.();
+    scrollToEdge();
   };
 
-  let prevTs: number | null = null;
+  const topSpacerH = ordered.length > 0 ? offsets[startIdx] : 0;
+  const botSpacerH =
+    ordered.length > 0 && endIdx >= startIdx ? Math.max(0, totalHeight - offsets[endIdx + 1]) : 0;
+  const visibleItems: React.ReactNode[] = [];
+  for (let i = startIdx; i <= endIdx; i++) {
+    const row = ordered[i];
+    visibleItems.push(
+      <MemoLogRow
+        key={row.id}
+        row={row}
+        prevTs={i > 0 ? ordered[i - 1].ts : null}
+        timeMode={timeMode}
+        ansiEnabled={ansiEnabled}
+        isFind={findMatchSet.has(row.id)}
+        isActiveFind={activeFindRowId === row.id}
+        registerNode={registerNode}
+      />
+    );
+  }
 
   return (
     <section className={`stream-pane ${wrapLines ? "" : "nowrap"}`} aria-label={title}>
@@ -302,9 +612,7 @@ function LogStreamPane({
           <CopyButton
             label="复制本栏"
             ariaLabel={`复制${title}可见日志`}
-            getText={() =>
-              ordered.map((r) => `[${formatClock(r.ts)}] [${r.source}] ${r.text}`).join("\n")
-            }
+            getText={() => ordered.map((r) => formatLogCopyLine(r)).join("\n")}
           />
         </div>
       </div>
@@ -318,53 +626,11 @@ function LogStreamPane({
         {ordered.length === 0 ? (
           <div style={{ padding: "24px 16px", color: "var(--text-dim)" }}>{emptyHint}</div>
         ) : (
-          ordered.map((row) => {
-            const deltaStr = formatDeltaMs(row.ts, prevTs);
-            prevTs = row.ts;
-
-            if (isEpochBanner(row)) {
-              return (
-                <div key={row.id} data-row-id={row.id} className="epoch-divider">
-                  <span>{formatClock(row.ts)}</span>
-                  <span>{row.text}</span>
-                </div>
-              );
-            }
-
-            const sev = levelOf(row);
-            const isFind = findMatchSet.has(row.id);
-            const isActiveFind = activeFindRowId === row.id;
-            const rowCls = [
-              "log-row",
-              sev === "ERROR" ? "is-err" : sev === "WARN" ? "is-warn" : "",
-              isFind ? "is-find" : "",
-              isActiveFind ? "is-find-active" : "",
-            ]
-              .filter(Boolean)
-              .join(" ");
-
-            const srcLower = row.source.toLowerCase();
-            const srcLabel =
-              row.source === "RTT" && row.channel !== undefined
-                ? `RTT#${row.channel}`
-                : row.source;
-            const timeLabel =
-              timeMode === "abs"
-                ? formatClock(row.ts)
-                : timeMode === "delta"
-                  ? deltaStr
-                  : `${formatClock(row.ts)} (${deltaStr})`;
-
-            return (
-              <div key={row.id} data-row-id={row.id} className={rowCls}>
-                <span className="ts-col">{timeLabel}</span>
-                <span className={`src-badge ${srcLower}`}>{srcLabel}</span>
-                <span className="msg-col">
-                  <AnsiText text={ansiEnabled && row.raw ? row.raw : row.text} enabled={ansiEnabled} />
-                </span>
-              </div>
-            );
-          })
+          <>
+            {topSpacerH > 0 && <div style={{ height: `${topSpacerH}px` }} aria-hidden="true" />}
+            {visibleItems}
+            {botSpacerH > 0 && <div style={{ height: `${botSpacerH}px` }} aria-hidden="true" />}
+          </>
         )}
 
         {userScrolledAway && (
@@ -375,7 +641,7 @@ function LogStreamPane({
       </div>
     </section>
   );
-}
+});
 
 interface ToastNotice {
   id: number;
@@ -419,6 +685,7 @@ function App() {
   const [ansiEnabled, setAnsiEnabled] = useState(true);
   const [newestFirst, setNewestFirst] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [autoScrollPulse, setAutoScrollPulse] = useState(0);
   const [lineWrap, setLineWrap] = useState(true);
   const [hideEmpty, setHideEmpty] = useState(false);
   const [actionBarOpen, setActionBarOpen] = useState(true);
@@ -452,7 +719,19 @@ function App() {
   // Phase 3: Waveform telemetry + Disk replay
   const [plotOpen, setPlotOpen] = useState(false);
   const [telemetrySamples, setTelemetrySamples] = useState<TelemetrySample[]>([]);
+  const [telemetryTotalCount, setTelemetryTotalCount] = useState(0);
   const justFloatLeftoverRef = useRef<Uint8Array>(new Uint8Array(0));
+
+  const clearTelemetry = useCallback(() => {
+    setTelemetrySamples([]);
+    setTelemetryTotalCount(0);
+    justFloatLeftoverRef.current = new Uint8Array(0);
+  }, []);
+
+  const resumeAutoScroll = useCallback(() => {
+    setAutoScroll(true);
+    setAutoScrollPulse((n) => n + 1);
+  }, []);
 
   const replayDialogRef = useRef<HTMLDialogElement>(null);
   const [replayOpen, setReplayOpen] = useState(false);
@@ -652,7 +931,7 @@ function App() {
     const added: TelemetrySample[] = [];
     const hexChunks: Uint8Array[] = [];
     for (const r of incoming) {
-      if (r.source === "SYS") continue;
+      if (r.source === "SYS" || rowDirection(r) === "tx") continue;
       const hexBytes = parseRawHexLogLine(r.text);
       if (hexBytes) {
         hexChunks.push(hexBytes);
@@ -676,6 +955,7 @@ function App() {
     }
     if (added.length > 0) {
       setTelemetrySamples((prev) => [...prev, ...added].slice(-4000));
+      setTelemetryTotalCount((c) => c + added.length);
     }
   }, []);
 
@@ -745,7 +1025,7 @@ function App() {
     if (mode === "demo") {
       let idx = 1;
       setRows([]);
-      setTelemetrySamples([]);
+      clearTelemetry();
       const timer = window.setInterval(() => {
         if (!alive) return;
         let source: Row["source"] = "RTT";
@@ -803,17 +1083,26 @@ function App() {
     afterRef.current = 0;
     sessionRef.current = "";
     setRows([]);
+    clearTelemetry();
+
+    let logTimer: number | undefined;
+    let statusTimer: number | undefined;
 
     const pollLogs = async () => {
       if (!alive) return;
       try {
-        const page = await api.readLogs(afterRef.current, true);
+        const isInitial = afterRef.current === 0;
+        const page = await api.readLogs(
+          afterRef.current,
+          true,
+          isInitial ? 1000 : 500,
+          isInitial ? 1000 : undefined
+        );
         if (!alive) return;
         if (sessionRef.current && sessionRef.current !== page.session) {
           afterRef.current = 0;
           setRows([]);
-          setTelemetrySamples([]);
-          justFloatLeftoverRef.current = new Uint8Array(0);
+          clearTelemetry();
         }
         sessionRef.current = page.session;
         if (page.rows.length > 0) {
@@ -823,20 +1112,30 @@ function App() {
         }
       } catch {
         // Silent retry during polling
+      } finally {
+        if (alive) {
+          logTimer = window.setTimeout(() => void pollLogs(), 220);
+        }
       }
     };
 
-    void refreshStatus(true, false);
+    const pollStatusLoop = async (initial: boolean) => {
+      if (!alive) return;
+      await refreshStatus(initial, false);
+      if (alive) {
+        statusTimer = window.setTimeout(() => void pollStatusLoop(false), 1500);
+      }
+    };
+
+    void pollStatusLoop(true);
     void pollLogs();
-    const logTimer = window.setInterval(() => void pollLogs(), 220);
-    const statusTimer = window.setInterval(() => void refreshStatus(false, false), 1500);
 
     return () => {
       alive = false;
-      window.clearInterval(logTimer);
-      window.clearInterval(statusTimer);
+      if (logTimer !== undefined) window.clearTimeout(logTimer);
+      if (statusTimer !== undefined) window.clearTimeout(statusTimer);
     };
-  }, [mode, refreshStatus, ingestTelemetryRows]);
+  }, [mode, refreshStatus, ingestTelemetryRows, clearTelemetry]);
 
   // Filtering
   const epochs = useMemo(() => {
@@ -884,31 +1183,32 @@ function App() {
     (cfg.rtt_framing === "raw" ? 1 : 0) +
     (cfg.uart_framing === "raw" ? 1 : 0);
 
-  const unifiedFiltered = useMemo(
-    () =>
-      filterRows(rows, {
-        ...commonFilter,
-        sourceFilter: viewMode === "rtt" ? "RTT" : viewMode === "uart" ? "UART" : "ALL",
-      }),
-    [rows, commonFilter, viewMode]
-  );
+  const unifiedFiltered = useMemo(() => {
+    if (viewMode === "split") return EMPTY_FILTER_RESULT;
+    return filterRows(rows, {
+      ...commonFilter,
+      sourceFilter: viewMode === "rtt" ? "RTT" : viewMode === "uart" ? "UART" : "ALL",
+    });
+  }, [rows, commonFilter, viewMode]);
 
-  const rttSplit = useMemo(
-    () => filterRows(rows, { ...commonFilter, sourceFilter: "RTT" }),
-    [rows, commonFilter]
-  );
-  const uartSplit = useMemo(
-    () => filterRows(rows, { ...commonFilter, sourceFilter: "UART" }),
-    [rows, commonFilter]
-  );
+  const rttSplit = useMemo(() => {
+    if (viewMode !== "split") return EMPTY_FILTER_RESULT;
+    return filterRows(rows, { ...commonFilter, sourceFilter: "RTT" });
+  }, [rows, commonFilter, viewMode]);
+
+  const uartSplit = useMemo(() => {
+    if (viewMode !== "split") return EMPTY_FILTER_RESULT;
+    return filterRows(rows, { ...commonFilter, sourceFilter: "UART" });
+  }, [rows, commonFilter, viewMode]);
 
   // Find-in-context against unified visible rows
   const activeSearchRows = viewMode === "split" ? rows : unifiedFiltered.rows;
   const findResult = useMemo(
-    () => findMatchIndices(activeSearchRows, findText, useRegex),
+    () => (findText.trim() ? findMatchIndices(activeSearchRows, findText, useRegex) : EMPTY_FIND),
     [activeSearchRows, findText, useRegex]
   );
   const findMatchSet = useMemo(() => {
+    if (findResult.indices.length === 0) return EMPTY_FIND_SET;
     const s = new Set<number>();
     for (const idx of findResult.indices) {
       s.add(activeSearchRows[idx].id);
@@ -2692,7 +2992,13 @@ function App() {
                 type="button"
                 className={`btn xs ${autoScroll ? "active" : ""}`}
                 aria-pressed={autoScroll}
-                onClick={() => setAutoScroll((v) => !v)}
+                onClick={() => {
+                  if (autoScroll) {
+                    setAutoScroll(false);
+                  } else {
+                    resumeAutoScroll();
+                  }
+                }}
               >
                 {autoScroll ? "自动滚屏" : "锁定屏幕"}
               </button>
@@ -2723,8 +3029,7 @@ function App() {
                 className="btn xs"
                 onClick={() => {
                   setRows([]);
-                  setTelemetrySamples([]);
-                  justFloatLeftoverRef.current = new Uint8Array(0);
+                  clearTelemetry();
                   if (daemonStatus?.session.last) {
                     afterRef.current = daemonStatus.session.last;
                   }
@@ -2738,10 +3043,8 @@ function App() {
           {plotOpen && (
             <WaveformDock
               samples={telemetrySamples}
-              onClear={() => {
-                setTelemetrySamples([]);
-                justFloatLeftoverRef.current = new Uint8Array(0);
-              }}
+              totalCount={telemetryTotalCount}
+              onClear={clearTelemetry}
               onClose={() => setPlotOpen(false)}
             />
           )}
@@ -2762,6 +3065,8 @@ function App() {
                 ansiEnabled={ansiEnabled}
                 newestFirst={newestFirst}
                 autoScroll={autoScroll}
+                autoScrollPulse={autoScrollPulse}
+                onResumeAutoScroll={resumeAutoScroll}
                 wrapLines={lineWrap}
                 activeFindRowId={activeFindRowId}
                 findMatchSet={findMatchSet}
@@ -2780,6 +3085,8 @@ function App() {
                 ansiEnabled={ansiEnabled}
                 newestFirst={newestFirst}
                 autoScroll={autoScroll}
+                autoScrollPulse={autoScrollPulse}
+                onResumeAutoScroll={resumeAutoScroll}
                 wrapLines={lineWrap}
                 activeFindRowId={activeFindRowId}
                 findMatchSet={findMatchSet}
@@ -2802,6 +3109,8 @@ function App() {
                 ansiEnabled={ansiEnabled}
                 newestFirst={newestFirst}
                 autoScroll={autoScroll}
+                autoScrollPulse={autoScrollPulse}
+                onResumeAutoScroll={resumeAutoScroll}
                 wrapLines={lineWrap}
                 activeFindRowId={activeFindRowId}
                 findMatchSet={findMatchSet}
@@ -3589,16 +3898,24 @@ function App() {
               {replayRows.length === 0 ? (
                 <div className="hint-line">选择左侧录制文件以查看日志记录。</div>
               ) : (
-                replayRows.map((r) => (
-                  <div key={`${r.id}-${r.ts}`} className="log-row">
-                    <span className="col-ts">{formatClock(r.ts)}</span>
-                    <span className={`col-src ${r.source}`}>
-                      {r.source}
-                      {r.channel !== undefined ? `#${r.channel}` : ""}
-                    </span>
-                    <span className={`col-text ${levelOf(r)}`}>{r.text}</span>
-                  </div>
-                ))
+                replayRows.map((r) => {
+                  const dir = rowDirection(r);
+                  const sev = levelOf(r);
+                  const rowCls = [
+                    "log-row",
+                    dir === "tx" ? "is-tx" : dir === "rx" ? "is-rx" : "",
+                    sev === "ERROR" ? "is-err" : sev === "WARN" ? "is-warn" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ");
+                  return (
+                    <div key={`${r.id}-${r.ts}`} className={rowCls}>
+                      <span className="ts-col">{formatClock(r.ts)}</span>
+                      <RowTagBadges row={r} />
+                      <span className="msg-col">{formatRowDisplayText(r)}</span>
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>

@@ -26,17 +26,17 @@
 ## 关键模块说明
 
 1. **后端守护进程（`capture/`）**：
-   - **`lib.rs`**：单实例 HTTP 服务（默认绑定 `127.0.0.1:37651`）、`LogStore` 内存 4000 行环形缓存 + `.jsonl` 磁盘落盘回溯、Epoch 轮次切换与 15 秒高频重启检测（≥ 4 次告警）。
-   - **`jlink.rs` / `probe.rs`**：双调试探针引擎。优先通过 `libloading` 动态加载系统探索到的 `JLink_x64.dll`；当未指定或使用通用 CMSIS-DAP / ST-Link / WCH-Link / RISC-V 时路由至 `probe-rs`。
+   - **`lib.rs`**：单实例 HTTP 服务（默认绑定 `127.0.0.1:37651`）、`LogStore` 内存 4000 行环形缓存 + `.jsonl` 磁盘落盘回溯、Epoch 轮次切换与 15 秒高频重启检测（≥ 4 次告警）；为 `Row` 维护可选 `direction`（`"tx"` / `"rx"`）并在 `compact=1` 输出 `[#id UART TX]` / `[#id RTT#ch RX]` 等方向标签，同时在回放筛选与烧录后 `rtt_address` 持久化上保持同步。
+   - **`jlink.rs` / `probe.rs`**：双调试探针引擎。优先通过 `libloading` 动态加载系统探索到的 `JLink_x64.dll`；在 `Flash` / `Reset` 放行前通过 `clear_rtt_magic_if_present` + `wait_rtt_magic_ready` 兼容带 Bootloader 跳转的固件，确保完整识别多通道 RTT 描述符；当未指定或使用通用 CMSIS-DAP / ST-Link / WCH-Link / RISC-V 时路由至 `probe-rs`。
    - **`input.rs`**：Windows 异步/同步混合 COM 口读写管理器（`UartManager::start` 在 600ms 内直报打开失败、`stop` 同步回收 OS 串口句柄）以及 Telnet RTT IAC 过滤与 UTF-8 安全分帧器。
    - **`build.rs` / `keil.rs`**：统一工程识别与构建输出解析器（Keil UV4、CMake File API `codemodel-v2`、CMSIS `cbuild`、IAR `iarbuild`、Rust `Cargo`）。
    - **`elf.rs` / `svd.rs`**：基于 `object` + `addr2line` + `gimli` 的 ELF/AXF 符号和行号提取，以及基于 `svd-parser` 的 CMSIS-SVD 派生外设与寄存器位域解码。
 2. **桌面壳（`src-tauri/`）**：
-   - 将前端打包产物直接静态内嵌，通过 `ensure_daemon()` 优先复用同目录 `trace-capture.exe --serve`，找不到时以自身 `--capture --serve` 兜底启动。
+   - [Cargo.toml](file:///g:/company/00-data/RTT/workbench/src-tauri/Cargo.toml) 直接定义 `[[bin]] name = "ProbeDock"`；[main.rs](file:///g:/company/00-data/RTT/workbench/src-tauri/src/main.rs) 将前端打包产物静态内嵌，通过 `ensure_daemon()` 优先复用同目录 `trace-capture.exe --serve`，找不到时以自身 `--capture --serve` 兜底启动，`read_logs` 支持透传 `limit` 与 `tail`。
    - 为避免重打包兼容性问题，[tauri.conf.json](file:///g:/company/00-data/RTT/workbench/src-tauri/tauri.conf.json) 中配置了原生对话框、WebView2 CSP 与 `ProbeDock.html` 资源打包。
 3. **前端工作台（`src/`）**：
-   - [main.tsx](file:///g:/company/00-data/RTT/workbench/src/main.tsx)：顶层连接栏、可折叠动作条、左右悬浮覆盖配置/检查器抽屉、日志流视图与同排过滤/排除/查找集群、右上角 `popover="manual"` 状态通知栈。
-   - [WaveformDock.tsx](file:///g:/company/00-data/RTT/workbench/src/WaveformDock.tsx) & [plotUtils.ts](file:///g:/company/00-data/RTT/workbench/src/plotUtils.ts)：Canvas 多通道示波器渲染引擎，支持每通道独立 Y 轴、框选/滚轮缩放、拖拽平移、暂停视窗但后台继续缓冲及十字准线读数。
+   - [main.tsx](file:///g:/company/00-data/RTT/workbench/src/main.tsx)：顶层连接栏、可折叠动作条、左右悬浮覆盖配置/检查器抽屉、`MemoLogRow` + 虚拟化 `LogStreamPane`（前缀和偏移 + 行高缓存 + `ResizeObserver` 护栏 + 按当前视图剪枝 `filterRows` + 链式非重入轮询 + 首帧 `tail=1000`）、`↗ 发送` / `↙ 接收` 行标记、以及右上角自动消退通知栈。
+   - [WaveformDock.tsx](file:///g:/company/00-data/RTT/workbench/src/WaveformDock.tsx) & [plotUtils.ts](file:///g:/company/00-data/RTT/workbench/src/plotUtils.ts)：Canvas 多通道示波器渲染引擎，支持 `叠加 / 分轨 / 共享Y轴` 三模式、图例悬停高亮、`全显` 一键恢复、平直线防遮挡错开、不可变 `frozenSamples` 暂停快照（跨 `4000` 点环形淘汰依然定格并精确计数）、零分配 `summarizeTelemetrySeries`，以及 `collectChannelPoints` 对窗口外孤立单点的过滤。
 
 ---
 

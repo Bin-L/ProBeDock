@@ -25,6 +25,7 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台（�
 ### 3. 多工具链编译与智能烧录闭环
 - 原生解析 **Keil `.uvprojx` / `.uvmpw`**、**CMake + Ninja / File API (`codemodel-v2`)**、**CMSIS `cbuild`**、**IAR `.ewp/.eww`**、**Rust `Cargo.toml`** 与自定义 Shell 构建命令。
 - 烧录前校验固件 SHA-256，内容一致默认跳过擦写直接复位；汇总 Flash / RAM 占用及增量变化；支持正常复位 / Core 软复位 / NRST 引脚复位与 J-Link 5V 目标供电控制。
+- **Bootloader 安全 RTT 重连同步**：烧录或复位放行芯片前先清理旧 RAM 中的 `"SEGGER RTT"` 魔数，并等待 Bootloader 跳转至 APP 初始化控制块与额外 Up 通道（如 `RTT#1 Telemetry`）后再挂载 RTT，自动持久化新地址。
 
 ### 4. 在线调试、CMSIS-SVD 解码与 Cortex-M 死机诊断
 - 支持按地址或 ELF 符号读写目标内存及 C 全局/静态变量、硬件断点、Cortex-M DWT 数据观察点、单步执行与 SWO/ITM Trace。
@@ -32,8 +33,9 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台（�
 
 ### 5. 紧凑工作台 UI、示波器级波形与 MCP 闭环
 - **非挤压悬浮覆盖抽屉**：左栏 `☰ 硬件` 与右栏 `检查器` 默认收起，日志区恒定占满 100% 宽；点开浮于两侧，点击外部窗口或按 `Esc` 自动收回。
-- **同排搜索与显示弹窗**：`分屏 / 融合 / RTT / UART` 视图切换、统一 `过滤 + 排除 + .* 正则 + 查找 (Ctrl+F)` 搜索集群，Epoch / 通道 / 级别 / 自动换行 / 隐藏空行 / HEX 帧格式收于 `⚙ 显示` 弹出层；顶部 `调试条` 单按钮展开/收起编译与内核动作栏；通知采用右上角 3 秒自动消退堆栈浮层。
-- **示波器级多通道遥测波形**：解析 `key=value`、FireWater CSV 与 Raw HEX JustFloat（`float32[] + 00 00 80 7F`）；支持 **每通道独立自适应 / 共享 Y 轴**、图例显隐与单通道隔离、左键框选放大 / 拖动平移、滚轮缩放、十字准线瞬时读数、`暂停看图（后台持续采集 4000 点）`、统计表与导出 CSV。
+- **TX/RX 收发双向可辨与同排搜索**：在「分屏 / 融合 / RTT / UART」及离线回放中均以 `↗ 发送` / `↙ 接收` 徽章、左侧色带与颜色直观区分发送与接收消息（同时保持 `expect_logs` 与波形不被 TX 回显误触发）；统一 `过滤 + 排除 + .* 正则 + 查找 (Ctrl+F)` 搜索集群，选项收于 `⚙ 显示` 弹出层；顶部 `调试条` 单按钮展开/收起编译与内核动作栏；通知采用右上角 3 秒自动消退堆栈浮层。
+- **万行级虚拟滚动与稳定贴底**：日志流采用行高估算+实测缓存虚拟滚动，4000 行缓冲下仅渲染视口几十行 DOM；首帧直读内存 `tail=1000` 并配合链式非重入轮询、`ResizeObserver` 护栏与「自动滚屏 / ↓ 跳到底部最新」保持 60fps 跟手。
+- **示波器级多通道遥测波形**：解析 `key=value`、FireWater CSV 与 Raw HEX JustFloat（`float32[] + 00 00 80 7F`）；支持 **叠加（平直线自动错开） / 分轨（独立水平轨道） / 共享 Y 轴** 三种视图、图例悬停高亮与「全显」一键恢复、自动屏蔽窗口外一次性单点噪声、框选放大 / 拖动平移 / 滚轮缩放、`暂停看图` 冻结不可变快照并累计后台真实新增点数、统计表与导出 CSV。
 - **Epoch 测试轮次分段 & 死机环告警**：每次烧录、复位或手动点击 `+ Epoch` 均切分新测试轮次；15 秒内连续复位 ≥ 4 次自动触发 Watchdog/Fault 重启循环告警。
 
 ---
@@ -60,7 +62,8 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台（�
 │   ├── ConnectionSettings.tsx# 折叠式板卡预设与动态串口扫描器
 │   ├── api.ts                # Tauri IPC / HTTP 双通道客户端
 │   ├── logUtils.ts / plotUtils.ts / boardPresets.ts / types.ts / style.css
-├── src-tauri/                # Tauri 2 桌面壳（内嵌前端资源与 --capture 兜底）
+├── src-tauri/                # Tauri 2 桌面壳（直接构建为 ProbeDock.exe，内嵌前端资源与 --capture 兜底）
+│   ├── Cargo.toml            # 定义 [[bin]] name = "ProbeDock"
 │   ├── tauri.conf.json
 │   ├── icons/                # 应用图标 (.ico / .png)
 │   └── src/main.rs
@@ -129,7 +132,7 @@ npm run build
 # 4. 构建后台守护进程 Release
 npm run capture
 
-# 5. 构建桌面客户端 Release（免安装便携 exe，输出在 src-tauri/target/release/）
+# 5. 构建桌面客户端 Release（免安装便携 exe，输出为 src-tauri/target/release/ProbeDock.exe）
 cargo tauri build --no-bundle
 
 # 6. 若本机已安装 NSIS，可生成安装向导 Setup.exe
