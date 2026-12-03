@@ -6,7 +6,7 @@
 
 > 当前版本：**`v0.0.2`** ｜ 开源协议：[Apache License 2.0](LICENSE)
 
-Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台（原名 Tracebench）。桌面端采用 **Tauri 2 + React 19 + TypeScript**，底层独立 Rust 守护进程 `trace-capture.exe` 负责跨电脑环境自动探测、双引擎调试探针连接（SEGGER **J-Link DLL 直连** / **`probe-rs`**）、多工具链编译与固件烧录、Cortex-M 现场诊断、CMSIS-SVD 寄存器解码、实时示波器波形与 **MCP 闭环调试调度**。
+Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。桌面端采用 **Tauri 2 + React 19 + TypeScript**，底层独立 Rust 守护进程 `trace-capture.exe` 负责跨电脑环境自动探测、双引擎调试探针连接（SEGGER **J-Link DLL 直连** / **`probe-rs`**）、多工具链编译与固件烧录、Cortex-M 现场诊断、CMSIS-SVD 寄存器解码、实时示波器波形与 **MCP 闭环调试调度**。
 
 > 详细架构与协议请见：[架构说明](docs/ARCHITECTURE.md) ｜ [32 个 MCP 工具参考手册](docs/MCP_TOOLS.md)
 
@@ -142,7 +142,7 @@ cargo tauri build
 ---
 
 ## 配置与数据存储
-- 配置文件默认位于 `%LOCALAPPDATA%\Tracebench\config.json`（兼容旧版，升级不丢失设置），可通过环境变量 `TRACEBENCH_CONFIG` 或 `--config` 覆盖。
+- 配置文件默认位于 `%LOCALAPPDATA%\Tracebench\config.json`，可通过环境变量 `TRACEBENCH_CONFIG` 或 `--config` 覆盖。
 - 会话录制文件（`.jsonl`）保存在工作目录 `recordings/`、Tauri 应用数据目录或 `--out` 指定目录中，支持界面离线分页回放与 AI 读取分析。
 
 ---
