@@ -1,6 +1,6 @@
 {
   "productName": "ProbeDock",
-  "version": "0.2.0",
+  "version": "0.0.1",
   "identifier": "local.tracebench.desktop",
   "build": {
     "beforeDevCommand": "npm run capture && npm run dev",
