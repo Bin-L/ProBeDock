@@ -1,0 +1,40 @@
+{
+  "productName": "ProbeDock",
+  "version": "0.2.0",
+  "identifier": "local.tracebench.desktop",
+  "build": {
+    "beforeDevCommand": "npm run capture && npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run capture && npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "create": false,
+        "title": "ProbeDock · 嵌入式 AI 调试坞",
+        "width": 1170,
+        "height": 770,
+        "minWidth": 800,
+        "minHeight": 560
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../capture/target/release/trace-capture.exe": "trace-capture.exe",
+      "../dist/ProbeDock.html": "ProbeDock.html"
+    }
+  }
+}

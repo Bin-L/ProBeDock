@@ -1,0 +1,141 @@
+<p align="center">
+  <img src="src/probedock-icon.png" alt="ProbeDock Icon" width="84" />
+</p>
+
+# ProbeDock
+
+Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台（原名 Tracebench）。桌面端采用 **Tauri 2 + React 19 + TypeScript**，底层独立 Rust 守护进程 `trace-capture.exe` 负责跨电脑环境自动探测、双引擎调试探针连接（SEGGER **J-Link DLL 直连** / **`probe-rs`**）、多工具链编译与固件烧录、Cortex-M 现场诊断、CMSIS-SVD 寄存器解码、实时示波器波形与 **MCP 闭环调试调度**。
+
+> 详细架构与协议请见：[架构说明](docs/ARCHITECTURE.md) ｜ [32 个 MCP 工具参考手册](docs/MCP_TOOLS.md)
+
+---
+
+## 核心特性
+
+### 1. 跨电脑通用自动探测与驱动体检
+- 自动从 Windows 注册表与常见路径探测 **SEGGER J-Link**（`JLink_x64.dll`，按版本号数值降序优选）、**Keil MDK**（`UV4.exe`）、**STM32CubeCLT**、**CMake**、**Ninja**、**arm-none-eabi-gcc**、**IAR `iarbuild`**、**CMSIS-Toolbox `cbuild`**、**Cargo**、**`probe-rs`** 与本机串口。
+- 通过 Windows SetupAPI 扫描 USB 调试探针（VID `1366` / `0483` / `2E8A` / `0D28` / `303A`）并识别驱动状态（SEGGER 原生驱动 vs WinUSB / STTub），辅助排查直连失败问题。
+
+### 2. J-Link RTT 与串口独立控制 + 双探针引擎
+- **J-Link / RTT 与串口 UART 独立解耦**：顶部栏与硬件抽屉均支持单独 `连接 J-Link` / `断开`、单独 `选择串口 + 打开串口` / `关闭`，也支持 `一键全连`（一侧失败不阻断另一侧）。
+- **双引擎后端**：默认直连 `JLink_x64.dll` 与 Keil 共存；内置 `probe-rs` 后端支持 ST-Link、CMSIS-DAP、WCH-Link、ESP USB-JTAG 与 RISC-V 芯片（烧录、RTT、断点、单步、内存与核心现场读取）。
+
+### 3. 多工具链编译与智能烧录闭环
+- 原生解析 **Keil `.uvprojx` / `.uvmpw`**、**CMake + Ninja / File API (`codemodel-v2`)**、**CMSIS `cbuild`**、**IAR `.ewp/.eww`**、**Rust `Cargo.toml`** 与自定义 Shell 构建命令。
+- 烧录前校验固件 SHA-256，内容一致默认跳过擦写直接复位；汇总 Flash / RAM 占用及增量变化；支持正常复位 / Core 软复位 / NRST 引脚复位与 J-Link 5V 目标供电控制。
+
+### 4. 在线调试、CMSIS-SVD 解码与 Cortex-M 死机诊断
+- 支持按地址或 ELF 符号读写目标内存及 C 全局/静态变量、硬件断点、Cortex-M DWT 数据观察点、单步执行与 SWO/ITM Trace。
+- 内置 DWARF 源码行号解析与 Cortex-M0/M0+/M3/M4/M7/M33 异常栈帧反解、Reset Reason（如 `RCC->CSR`）读取与 CMSIS-SVD 外设位域自动解码。
+
+### 5. 紧凑工作台 UI、示波器级波形与 MCP 闭环
+- **非挤压悬浮覆盖抽屉**：左栏 `☰ 硬件` 与右栏 `检查器` 默认收起，日志区恒定占满 100% 宽；点开浮于两侧，点击外部窗口或按 `Esc` 自动收回。
+- **同排搜索与显示弹窗**：`分屏 / 融合 / RTT / UART` 视图切换、统一 `过滤 + 排除 + .* 正则 + 查找 (Ctrl+F)` 搜索集群，Epoch / 通道 / 级别 / 自动换行 / 隐藏空行 / HEX 帧格式收于 `⚙ 显示` 弹出层；顶部 `调试条` 单按钮展开/收起编译与内核动作栏；通知采用右上角 3 秒自动消退堆栈浮层。
+- **示波器级多通道遥测波形**：解析 `key=value`、FireWater CSV 与 Raw HEX JustFloat（`float32[] + 00 00 80 7F`）；支持 **每通道独立自适应 / 共享 Y 轴**、图例显隐与单通道隔离、左键框选放大 / 拖动平移、滚轮缩放、十字准线瞬时读数、`暂停看图（后台持续采集 4000 点）`、统计表与导出 CSV。
+- **Epoch 测试轮次分段 & 死机环告警**：每次烧录、复位或手动点击 `+ Epoch` 均切分新测试轮次；15 秒内连续复位 ≥ 4 次自动触发 Watchdog/Fault 重启循环告警。
+
+---
+
+## 目录结构
+
+```text
+.
+├── capture/                  # Rust 后台守护进程、探针/串口引擎、工具链构建与 MCP 服务 (trace-capture)
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs            # HTTP 服务 (:37651)、会话与 Epoch 存储、闭环调试协调
+│       ├── mcp.rs            # MCP (JSON-RPC 2.0) stdio 服务端（32 个闭环工具）
+│       ├── jlink.rs          # SEGGER JLink_x64.dll FFI 直连、RTT、断点/DWT、Fault 诊断
+│       ├── probe.rs          # probe-rs 后端（ST-Link / CMSIS-DAP / RISC-V 等）
+│       ├── input.rs          # 同步串口管理 (COM)、Telnet RTT 与 UTF-8/Raw HEX 分帧
+│       ├── build.rs / keil.rs# Keil / CMake / cbuild / IAR / Cargo 多工具链解析与构建
+│       ├── elf.rs / svd.rs   # ELF/DWARF 符号行号解析与 CMSIS-SVD 位域解码
+│       ├── discover.rs       # 注册表与 SetupAPI USB/工具链自动探测
+│       └── config.rs         # 配置持久化与标准化
+├── src/                      # React 19 + TypeScript 前端桌面/网页工作台
+│   ├── main.tsx              # 主工作台、悬浮配置/检查器抽屉、日志流、通知浮层
+│   ├── WaveformDock.tsx      # 多通道交互示波器波形控件
+│   ├── ConnectionSettings.tsx# 折叠式板卡预设与动态串口扫描器
+│   ├── api.ts                # Tauri IPC / HTTP 双通道客户端
+│   ├── logUtils.ts / plotUtils.ts / boardPresets.ts / types.ts / style.css
+├── src-tauri/                # Tauri 2 桌面壳（内嵌前端资源与 --capture 兜底）
+│   ├── tauri.conf.json
+│   ├── icons/                # 应用图标 (.ico / .png)
+│   └── src/main.rs
+├── scripts/build-single.mjs  # 打包单文件独立 HTML (dist/ProbeDock.html)
+├── tests/                    # Node 原生单测 (npm run test:ui)
+└── docs/                     # 架构与 MCP 工具详细文档
+```
+
+---
+
+## 快速使用
+
+### 方式一：桌面便携版
+将编译产物 `ProbeDock.exe` 与 `trace-capture.exe`（以及可选的浏览器单文件页面 `ProbeDock.html`）放在同一目录，在预装 Edge WebView2 Runtime 的 Windows 10/11 上双击 `ProbeDock.exe` 即可使用，无需安装向导：
+- **仅连接串口**：顶部串口下拉选中目标口（如 `COM3`）→ 点击 **打开串口**；
+- **连接 J-Link RTT**：点击左上 **`☰ 硬件`** 配置/确认 MCU 型号（或载入工程自动识别）→ 点击顶部 **连接 J-Link**；
+- **单独复制 `ProbeDock.exe`**：内部通过 `--capture` 自带 J-Link DLL + 串口基础服务；如需 `probe-rs` 多探针及外部 AI 挂载 `--mcp`，请保留同目录下的 `trace-capture.exe`。
+
+### 方式二：命令行独立启动 / 浏览器访问
+后台守护进程固定监听 `http://127.0.0.1:37651`（同一时刻仅运行一个实例）：
+
+```powershell
+.\trace-capture.exe --check                              # 打印探测到的 J-Link DLL / Keil / CubeCLT / USB 探针与串口
+.\trace-capture.exe --serve                              # 启动后台待命服务（搭配浏览器或 ProbeDock.html 使用）
+.\trace-capture.exe --demo                               # 启动模拟硬件流演示
+.\trace-capture.exe --device STM32F407ZG --uart COM3 --baud 115200
+.\trace-capture.exe --rtt 19021 --uart COM3 --out D:\logs
+```
+
+### 方式三：接入 AI（Codex / Antigravity / Claude Code）MCP 闭环
+
+在 AI 客户端的 MCP 配置中加入以下条目（将路径替换为实际位置）：
+
+```toml
+[mcp_servers.probedock]
+command = 'D:\ProbeDock\trace-capture.exe'
+args = ["--mcp"]
+```
+
+完整 32 个工具清单、参数说明与闭环用法请查阅 [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md)。
+
+---
+
+## 从源码构建与测试
+
+### 环境依赖
+- **Node.js** >= 22.12（前端构建与 `node --test` 单测）
+- **Rust MSVC 工具链** + **Windows C++ Build Tools**
+- **Tauri CLI 2**（如 `cargo install tauri-cli --version "^2"`）
+- *(可选)* **NSIS**（仅生成 Windows `Setup.exe` 安装包时需要）
+
+### 常用命令
+
+```powershell
+# 1. 安装前端依赖
+npm install
+
+# 2. 运行前后端测试与类型检查
+npm run test:ui
+npx tsc --noEmit
+cargo test --manifest-path capture/Cargo.toml
+
+# 3. 单独构建前端与单文件 ProbeDock.html
+npm run build
+
+# 4. 构建后台守护进程 Release
+npm run capture
+
+# 5. 构建桌面客户端 Release（免安装便携 exe，输出在 src-tauri/target/release/）
+cargo tauri build --no-bundle
+
+# 6. 若本机已安装 NSIS，可生成安装向导 Setup.exe
+cargo tauri build
+```
+
+---
+
+## 配置与数据存储
+- 配置文件默认位于 `%LOCALAPPDATA%\Tracebench\config.json`（兼容旧版，升级不丢失设置），可通过环境变量 `TRACEBENCH_CONFIG` 或 `--config` 覆盖。
+- 会话录制文件（`.jsonl`）保存在工作目录 `recordings/`、Tauri 应用数据目录或 `--out` 指定目录中，支持界面离线分页回放与 AI 读取分析。

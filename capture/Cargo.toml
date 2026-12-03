@@ -1,0 +1,33 @@
+[package]
+name = "trace-capture"
+version = "0.2.0"
+edition = "2021"
+
+[features]
+default = ["probe-rs-backend"]
+probe-rs-backend = ["dep:probe-rs"]
+
+[dependencies]
+addr2line = "0.24"
+encoding_rs = "0.8"
+gimli = "0.31"
+libloading = "0.8"
+object = "0.36"
+probe-rs = { version = "0.32", default-features = false, features = ["builtin-targets", "builtin-formats"], optional = true }
+regex = "1"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+svd-parser = "0.14"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_Communication",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }

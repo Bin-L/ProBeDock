@@ -1,0 +1,14 @@
+node_modules/
+dist/
+target/
+**/target/
+src-tauri/gen/
+recordings/
+*.log
+*.zip
+*.tmp
+.DS_Store
+Thumbs.db
+.env
+.env.*
+tracebench.config.json
