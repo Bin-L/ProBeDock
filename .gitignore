@@ -12,3 +12,4 @@ Thumbs.db
 .env
 .env.*
 tracebench.config.json
+exdata/

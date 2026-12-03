@@ -169,6 +169,47 @@ impl ElfSymbolizer {
         Ok(Self { loader, bytes })
     }
 
+    fn clean_dwarf_file(raw: Option<&str>) -> Option<String> {
+        raw.map(|s| {
+            #[cfg(windows)]
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return stripped.to_owned();
+            }
+            s.to_owned()
+        })
+    }
+
+    fn is_in_allocated_section(&self, addr: u64) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        let Ok(obj) = object::File::parse(&*self.bytes) else {
+            return false;
+        };
+        let mut has_any = false;
+        for sec in obj.sections() {
+            let start = sec.address();
+            let size = sec.size();
+            if start == 0 || size == 0 {
+                continue;
+            }
+            if matches!(
+                sec.kind(),
+                SectionKind::Text
+                    | SectionKind::Data
+                    | SectionKind::ReadOnlyData
+                    | SectionKind::ReadOnlyString
+                    | SectionKind::UninitializedData
+            ) {
+                has_any = true;
+                if addr >= start && addr < start.saturating_add(size) {
+                    return true;
+                }
+            }
+        }
+        !has_any
+    }
+
     pub fn resolve(&self, addr: u32, is_return_addr: bool) -> ResolvedLocation {
         let clean = addr & !1;
         let candidates: [u64; 2] = if is_return_addr {
@@ -193,7 +234,7 @@ impl ElfSymbolizer {
                         return ResolvedLocation {
                             address: format!("0x{addr:08X}"),
                             function: func.or_else(|| self.find_symbol_name(probe)),
-                            file: loc.as_ref().and_then(|l| l.file).map(ToOwned::to_owned),
+                            file: Self::clean_dwarf_file(loc.as_ref().and_then(|l| l.file)),
                             line: loc.as_ref().and_then(|l| l.line),
                             column: loc.as_ref().and_then(|l| l.column),
                         };
@@ -204,7 +245,7 @@ impl ElfSymbolizer {
                 return ResolvedLocation {
                     address: format!("0x{addr:08X}"),
                     function: self.find_symbol_name(probe),
-                    file: loc.file.map(ToOwned::to_owned),
+                    file: Self::clean_dwarf_file(loc.file),
                     line: loc.line,
                     column: loc.column,
                 };
@@ -226,8 +267,10 @@ impl ElfSymbolizer {
             return false;
         }
         if let Ok(obj) = object::File::parse(&*self.bytes) {
+            let mut has_text_section = false;
             for sec in obj.sections() {
-                if sec.kind() == SectionKind::Text {
+                if sec.kind() == SectionKind::Text && sec.size() > 0 {
+                    has_text_section = true;
                     let start = sec.address();
                     let end = start.saturating_add(sec.size());
                     if clean >= start && clean < end {
@@ -235,8 +278,22 @@ impl ElfSymbolizer {
                     }
                 }
             }
+            if !has_text_section {
+                for sym in obj.symbols() {
+                    let start = sym.address();
+                    let size = sym.size();
+                    if sym.kind() == object::SymbolKind::Text
+                        && start > 0
+                        && size > 0
+                        && clean >= start
+                        && clean < start.saturating_add(size)
+                    {
+                        return true;
+                    }
+                }
+            }
         }
-        self.loader.find_symbol(clean).is_some()
+        false
     }
 
     pub fn resolve_inline_addresses(&self, text: &str) -> Vec<ResolvedLocation> {
@@ -264,8 +321,9 @@ impl ElfSymbolizer {
     }
 
     fn find_symbol_name(&self, addr: u64) -> Option<String> {
-        if let Some(name) = self.loader.find_symbol(addr) {
-            return Some(addr2line::demangle_auto(name.into(), None).into_owned());
+        // Avoid matching arbitrary unmapped values (e.g. 0xDEADBEEF or random stack ints) to the last ELF symbol.
+        if !self.is_in_allocated_section(addr) {
+            return None;
         }
         if let Ok(obj) = object::File::parse(&*self.bytes) {
             let mut best: Option<(u64, String)> = None;
@@ -298,6 +356,9 @@ impl ElfSymbolizer {
                 }
                 return Some(format!("{name}+0x{offset:X}"));
             }
+        }
+        if let Some(name) = self.loader.find_symbol(addr) {
+            return Some(addr2line::demangle_auto(name.into(), None).into_owned());
         }
         None
     }
@@ -516,5 +577,18 @@ mod tests {
         assert_eq!(fp.zi_data_bytes, 4096);
         assert_eq!(fp.flash_limit_bytes, Some(1024 * 1024));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleans_windows_verbatim_dwarf_paths() {
+        #[cfg(windows)]
+        assert_eq!(
+            ElfSymbolizer::clean_dwarf_file(Some(r"\\?\G:\repo\app.c")).as_deref(),
+            Some(r"G:\repo\app.c")
+        );
+        assert_eq!(
+            ElfSymbolizer::clean_dwarf_file(Some("/src/app.c")).as_deref(),
+            Some("/src/app.c")
+        );
     }
 }

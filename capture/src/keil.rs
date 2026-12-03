@@ -96,11 +96,27 @@ pub fn normalize_jlink_device(keil_device: &str) -> String {
     keil_device.trim().to_owned()
 }
 
+pub(crate) fn clean_canonical_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(drive) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(drive);
+        }
+    }
+    path
+}
+
 pub fn inspect_uvprojx(project_path: &Path) -> Result<KeilProjectInfo, String> {
     if !project_path.is_file() {
         return Err(format!("Keil 工程文件不存在：{}", project_path.display()));
     }
-    let abs_proj = fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
+    let abs_proj = clean_canonical_path(
+        fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf()),
+    );
     let proj_dir = abs_proj
         .parent()
         .ok_or_else(|| "无法获取工程所在目录".to_owned())?;
@@ -190,22 +206,40 @@ fn extract_cpu_type(cpu_attr: &str) -> Option<String> {
     re.captures(cpu_attr).map(|c| c[1].to_owned())
 }
 
+fn parse_hex_or_dec_u64(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
 fn extract_cpu_region_size(cpu_attr: &str, prefix: &str) -> Option<u64> {
-    let pat = format!(r#"{prefix}\([^,]+,\s*(0x[0-9a-fA-F]+|\d+)\)"#);
+    // Supports both Keil formats:
+    //   `IROM(0x08000000,0x100000)` -> explicit size
+    //   `IROM(0x8000000-0x80FFFFF)` -> inclusive start-end range
+    let pat = format!(r"(?i)\b{prefix}\(\s*(0x[0-9a-fA-F]+|\d+)\s*([-,])\s*(0x[0-9a-fA-F]+|\d+)\s*\)");
     let re = Regex::new(&pat).ok()?;
     let mut sum = 0u64;
     let mut found = false;
     for cap in re.captures_iter(cpu_attr) {
-        let raw = &cap[1];
-        let val = if let Some(h) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-            u64::from_str_radix(h, 16).ok()
-        } else {
-            raw.parse::<u64>().ok()
+        let Some(first) = parse_hex_or_dec_u64(&cap[1]) else {
+            continue;
         };
-        if let Some(v) = val {
-            sum = sum.saturating_add(v);
-            found = true;
-        }
+        let Some(second) = parse_hex_or_dec_u64(&cap[3]) else {
+            continue;
+        };
+        let size = if &cap[2] == "-" {
+            if second < first {
+                continue;
+            }
+            second.saturating_sub(first).saturating_add(1)
+        } else {
+            second
+        };
+        sum = sum.saturating_add(size);
+        found = true;
     }
     found.then_some(sum)
 }
@@ -612,5 +646,24 @@ compiling main.c...
             Some(r"$$Device:STM32F407ZGTx$CMSIS\SVD\STM32F40x.svd")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_hyphenated_cpu_ranges_and_strips_windows_verbatim_prefix() {
+        let cpu = r#"IRAM(0x20000000-0x2001BFFF) IRAM2(0x2001C000-0x2001FFFF) IROM(0x8000000-0x80FFFFF) CLOCK(25000000) FPU2 CPUTYPE("Cortex-M4") TZ"#;
+        assert_eq!(extract_cpu_region_size(cpu, "IROM"), Some(0x10_0000));
+        assert_eq!(extract_cpu_region_size(cpu, "IRAM"), Some(0x1_C000));
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                clean_canonical_path(PathBuf::from(r"\\?\G:\repo\Demo.uvprojx")),
+                PathBuf::from(r"G:\repo\Demo.uvprojx")
+            );
+            assert_eq!(
+                clean_canonical_path(PathBuf::from(r"\\?\UNC\server\share\Demo.uvprojx")),
+                PathBuf::from(r"\\server\share\Demo.uvprojx")
+            );
+        }
     }
 }

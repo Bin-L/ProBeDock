@@ -648,6 +648,36 @@ impl DllApi {
         Ok(n as usize)
     }
 
+    fn try_recover_swd(&self) -> bool {
+        unsafe {
+            if (self.is_open)() == 0 {
+                return false;
+            }
+            (self.connect)() >= 0
+        }
+    }
+
+    fn is_stm32f2_f4_f7(device: &str) -> bool {
+        let u = device.trim().to_ascii_uppercase();
+        u.starts_with("STM32F2") || u.starts_with("STM32F4") || u.starts_with("STM32F7")
+    }
+
+    fn freeze_stm32_watchdogs(&self, device_hint: Option<&str>) {
+        // Prevent STM32F2/F4/F7 IWDG/WWDG hardware timers from resetting the MCU while halted in a debugger.
+        if !device_hint.is_some_and(Self::is_stm32f2_f4_f7) {
+            return;
+        }
+        const DBGMCU_APB1_FZ: u32 = 0xE004_2008;
+        const DBG_WWDG_STOP: u32 = 1 << 11;
+        const DBG_IWDG_STOP: u32 = 1 << 12;
+        let mask = DBG_WWDG_STOP | DBG_IWDG_STOP;
+        if let Ok(cur) = self.read_mem_u32(DBGMCU_APB1_FZ) {
+            if (cur & mask) != mask {
+                let _ = self.write_mem_u32(DBGMCU_APB1_FZ, cur | mask);
+            }
+        }
+    }
+
     fn read_mem_with_width(&self, addr: u32, len: usize, width: u32) -> Result<Vec<u8>, String> {
         let clamped = len.clamp(1, 64 * 1024);
         let w = match width {
@@ -655,7 +685,10 @@ impl DllApi {
             _ => 0,
         };
         let mut buf = vec![0u8; clamped];
-        let n = unsafe { (self.read_mem_ex)(addr, clamped as u32, buf.as_mut_ptr(), w) };
+        let mut n = unsafe { (self.read_mem_ex)(addr, clamped as u32, buf.as_mut_ptr(), w) };
+        if n < 0 && self.try_recover_swd() {
+            n = unsafe { (self.read_mem_ex)(addr, clamped as u32, buf.as_mut_ptr(), w) };
+        }
         if n < 0 {
             return Err(format!("读取内存 0x{addr:08X} ({clamped}B) 失败 (code {n})"));
         }
@@ -740,12 +773,25 @@ impl DllApi {
     }
 
     fn step_instruction(&self) -> Result<u32, String> {
+        let halted = unsafe { (self.is_halted)() };
+        if halted < 0 {
+            return Err(format!("查询目标运行状态失败 (code {halted})"));
+        }
+        if halted == 0 {
+            return Err("目标当前正在运行，请先执行暂停 (Halt) 或等待断点命中后再单步执行".into());
+        }
         let step_fn = self
             .step
             .ok_or_else(|| "当前 JLink_x64.dll 未导出 JLINKARM_Step".to_owned())?;
         let rc = unsafe { step_fn() };
         if rc < 0 {
             return Err(format!("单步执行失败 (code {rc})"));
+        }
+        for _ in 0..10 {
+            if unsafe { (self.is_halted)() } > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
         }
         self.read_current_pc()
     }
@@ -874,9 +920,18 @@ impl DllApi {
         if rc < 0 {
             return Err(format!("批量读取 CPU 寄存器失败 (code {rc})"));
         }
+        let has_zero_status = statuses[..n].iter().any(|&s| s == 0);
         let mut out = Vec::with_capacity(n);
-        for (idx, val) in ids[..n].iter().zip(vals.into_iter()) {
-            let name_ptr = unsafe { (self.get_register_name)(*idx) };
+        let mut pc_val = None;
+        let mut sp_val = None;
+        let mut lr_val = None;
+        for i in 0..n {
+            if has_zero_status && statuses[i] != 0 {
+                continue;
+            }
+            let idx = ids[i];
+            let val = vals[i];
+            let name_ptr = unsafe { (self.get_register_name)(idx) };
             let name = if name_ptr.is_null() {
                 format!("R{idx}")
             } else {
@@ -885,7 +940,20 @@ impl DllApi {
                     .trim()
                     .to_owned()
             };
+            let up = name.to_ascii_uppercase();
+            if up == "R15 (PC)" || up == "PC" || up == "R15" {
+                pc_val = Some(val);
+            } else if up == "R13 (SP)" || up == "SP" || up == "MSP" {
+                sp_val.get_or_insert(val);
+            } else if up == "R14 (LR)" || up == "LR" || up == "R14" {
+                lr_val.get_or_insert(val);
+            }
             out.push((name, val));
+        }
+        if out.is_empty()
+            || (pc_val == Some(0xDEAD_BEEF) && sp_val == Some(0xDEAD_BEEF) && lr_val == Some(0xDEAD_BEEF))
+        {
+            return Err("CPU 寄存器不可用 (0xDEADBEEF)：目标可能未暂停或 SWD 通信已中断，请尝试 Reset 或重新连接".into());
         }
         Ok(out)
     }
@@ -920,8 +988,11 @@ impl DllApi {
             .ok_or_else(|| "固件路径包含非 UTF-8 字符".to_owned())?;
         let c_path = CString::new(path_str).map_err(|_| "路径含空字节".to_owned())?;
 
+        // Reset and halt at vector 0 before erasing/programming flash so running firmware
+        // (e.g. software-started IWDG, active DMA, or PLL clocks) cannot reset the MCU mid-flash.
         unsafe {
-            if (self.is_halted)() == 0 {
+            (self.set_reset_delay)(10);
+            if (self.reset)() < 0 && (self.is_halted)() == 0 {
                 let _ = (self.halt)();
             }
         }
@@ -992,10 +1063,13 @@ impl DllApi {
             }
         }
 
-        if !self.is_target_connected() {
+        if !self.is_target_connected() && !self.try_recover_swd() {
             return Err("J-Link 未连接目标芯片，请先连接或烧录。".into());
         }
-        let was_halted = unsafe { (self.is_halted)() };
+        let mut was_halted = unsafe { (self.is_halted)() };
+        if was_halted < 0 && self.try_recover_swd() {
+            was_halted = unsafe { (self.is_halted)() };
+        }
         if was_halted < 0 {
             return Err(format!("查询目标运行状态失败 (code {was_halted})"));
         }
@@ -1013,7 +1087,26 @@ impl DllApi {
             _marker: std::marker::PhantomData,
         };
 
-        let reg_pairs = self.read_all_registers()?;
+        let reg_pairs = match self.read_all_registers() {
+            Ok(pairs) => pairs,
+            Err(first_err) => {
+                // Recover once if J-Link cached `is_connected() == 1` over a dropped SWD link.
+                if self.try_recover_swd() {
+                    if unsafe { (self.is_halted)() } == 0 {
+                        unsafe {
+                            let _ = (self.halt)();
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                        auto_halted = true;
+                        resume_guard.should_resume = true;
+                    }
+                    self.read_all_registers().map_err(|_| first_err)?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+        self.freeze_stm32_watchdogs(device_hint);
         let mut registers = BTreeMap::new();
         let mut by_upper: BTreeMap<String, u32> = BTreeMap::new();
         for (name, val) in &reg_pairs {
@@ -2069,15 +2162,17 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                 let _ = reply.send(res);
             }
             Ok(Command::Halt { reply }) => {
+                let device_hint = st.active_params.as_ref().map(|p| p.device.clone());
                 let res = match st.api.as_ref() {
-                    Some(api) if api.is_target_connected() => unsafe {
-                        let rc = (api.halt)();
+                    Some(api) if api.is_target_connected() => {
+                        let rc = unsafe { (api.halt)() };
                         if rc == 0 {
+                            api.freeze_stm32_watchdogs(device_hint.as_deref());
                             Ok(())
                         } else {
                             Err(format!("暂停目标失败 (code {rc})"))
                         }
-                    },
+                    }
                     _ => Err("J-Link 未连接目标".into()),
                 };
                 let _ = reply.send(res);
@@ -2125,15 +2220,19 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                 let _ = reply.send(res);
             }
             Ok(Command::SetBreakpoint { addr, reply }) => {
+                let device_hint = st.active_params.as_ref().map(|p| p.device.clone());
                 let res = match st.api.as_ref().filter(|a| a.is_target_connected()) {
-                    Some(api) => match api.set_breakpoint(addr) {
-                        Ok(bp) => {
-                            st.breakpoints.retain(|x| x.handle != bp.handle);
-                            st.breakpoints.push(bp.clone());
-                            Ok(bp)
+                    Some(api) => {
+                        api.freeze_stm32_watchdogs(device_hint.as_deref());
+                        match api.set_breakpoint(addr) {
+                            Ok(bp) => {
+                                st.breakpoints.retain(|x| x.handle != bp.handle);
+                                st.breakpoints.push(bp.clone());
+                                Ok(bp)
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
-                    },
+                    }
                     None => Err("J-Link 未连接目标".into()),
                 };
                 let _ = reply.send(res);
@@ -2169,26 +2268,30 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                 size_bytes,
                 reply,
             }) => {
+                let device_hint = st.active_params.as_ref().map(|p| p.device.clone());
                 let res = match st.api.as_ref().filter(|a| a.is_target_connected()) {
-                    Some(api) => match api.max_dwt_comparators() {
-                        Ok(num_comp) => {
-                            let next_slot = (0..num_comp)
-                                .find(|s| !st.watchpoints.iter().any(|w| w.slot == *s));
-                            match next_slot {
-                                Some(slot) => {
-                                    match api.set_dwt_watchpoint(slot, addr, &access, size_bytes) {
-                                        Ok(wp) => {
-                                            st.watchpoints.push(wp.clone());
-                                            Ok(wp)
+                    Some(api) => {
+                        api.freeze_stm32_watchdogs(device_hint.as_deref());
+                        match api.max_dwt_comparators() {
+                            Ok(num_comp) => {
+                                let next_slot = (0..num_comp)
+                                    .find(|s| !st.watchpoints.iter().any(|w| w.slot == *s));
+                                match next_slot {
+                                    Some(slot) => {
+                                        match api.set_dwt_watchpoint(slot, addr, &access, size_bytes) {
+                                            Ok(wp) => {
+                                                st.watchpoints.push(wp.clone());
+                                                Ok(wp)
+                                            }
+                                            Err(e) => Err(e),
                                         }
-                                        Err(e) => Err(e),
                                     }
+                                    None => Err(format!("无空闲 DWT 观察点槽位 (上限 {num_comp})")),
                                 }
-                                None => Err(format!("无空闲 DWT 观察点槽位 (上限 {num_comp})")),
                             }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
-                    },
+                    }
                     None => Err("J-Link 未连接目标".into()),
                 };
                 let _ = reply.send(res);
@@ -2648,5 +2751,14 @@ mod tests {
         );
         assert!(encode_dwt_watchpoint(0x2000_0102, "write", 4, true).is_err());
         assert!(encode_dwt_watchpoint(0x2000_0100, "exec", 4, false).is_err());
+    }
+
+    #[test]
+    fn recognizes_stm32f2_f4_f7_for_dbgmcu_watchdog_freeze() {
+        assert!(DllApi::is_stm32f2_f4_f7("STM32F407ZGT6"));
+        assert!(DllApi::is_stm32f2_f4_f7("stm32f429zi"));
+        assert!(DllApi::is_stm32f2_f4_f7("STM32F746NG"));
+        assert!(!DllApi::is_stm32f2_f4_f7("STM32F103C8"));
+        assert!(!DllApi::is_stm32f2_f4_f7("STM32H743VI"));
     }
 }

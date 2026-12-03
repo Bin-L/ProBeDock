@@ -187,7 +187,7 @@ impl Drop for SessionStore {
 impl SessionStore {
     pub fn new(out_dir: PathBuf, label: &str) -> io::Result<Self> {
         fs::create_dir_all(&out_dir)?;
-        let out_dir = fs::canonicalize(&out_dir).unwrap_or(out_dir);
+        let out_dir = keil::clean_canonical_path(fs::canonicalize(&out_dir).unwrap_or(out_dir));
         let id = format!("{}-{}", now_ms(), std::process::id());
         let path = out_dir.join(format!("{id}.jsonl"));
         let file = OpenOptions::new()
@@ -613,10 +613,13 @@ impl SessionStore {
             out_dir.join(trimmed)
         };
 
-        let canon_dir = out_dir.canonicalize().unwrap_or_else(|_| out_dir.clone());
-        let canon_target = target
-            .canonicalize()
-            .map_err(|e| format!("会话文件不存在 ({}): {e}", target.display()))?;
+        let canon_dir =
+            keil::clean_canonical_path(out_dir.canonicalize().unwrap_or_else(|_| out_dir.clone()));
+        let canon_target = keil::clean_canonical_path(
+            target
+                .canonicalize()
+                .map_err(|e| format!("会话文件不存在 ({}): {e}", target.display()))?,
+        );
         if !canon_target.starts_with(&canon_dir) {
             return Err("禁止读取录制目录之外的文件".to_owned());
         }
@@ -3076,7 +3079,11 @@ fn route_http(
         },
         ("POST", "/api/project/inspect") => match parse_json_body::<Value>(body) {
             Ok(v) => {
-                let path_str = v["path"].as_str().unwrap_or("").trim();
+                let path_str = v["path"]
+                    .as_str()
+                    .or_else(|| v["project_path"].as_str())
+                    .unwrap_or("")
+                    .trim();
                 let toolchain = v["toolchain"].as_str();
                 if path_str.is_empty() && toolchain.is_none() {
                     return json_err("400 Bad Request", "path 不能为空");
@@ -3195,7 +3202,10 @@ fn route_http(
         ("POST", "/api/mem/read") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let target = v["address"].as_str().or(v["symbol"].as_str()).unwrap_or("");
-            let size = v["size"].as_u64().unwrap_or(16) as usize;
+            let size = v["size"]
+                .as_u64()
+                .or_else(|| v["len"].as_u64())
+                .unwrap_or(16) as usize;
             let width = v["width"].as_u64().unwrap_or(0) as u32;
             match daemon.read_memory(target, size, width) {
                 Ok(res) => json_ok(res),
