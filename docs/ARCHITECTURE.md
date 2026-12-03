@@ -43,7 +43,7 @@
 ## 本地 HTTP API 一览（`127.0.0.1:37651`）
 
 ### 状态、日志与会话
-- `GET /`：返回内置单文件网页版 `ProbeDock.html`（兼容回退 `Tracebench.html`）
+- `GET /`：返回内置单文件网页版 `ProbeDock.html`
 - `GET /api/status`（可选 `?refresh=1`）：返回环境探测、配置、探针、RTT 通道与当前 Epoch
 - `GET /api/ports` / `GET /api/probes`：枚举可用串口 / 在线探针
 - `GET /api/logs`：按游标读取日志（支持 `after`, `limit`, `tail`, `epoch`, `source`, `channel`, `contains`, `raw`, `compact`）
