@@ -215,6 +215,7 @@ export interface SessionReadPage {
   limit: number;
   total_matched: number;
   has_more: boolean;
+  next_offset?: number | null;
   rows: Row[];
 }
 

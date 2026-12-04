@@ -2,6 +2,7 @@ pub mod build;
 pub mod config;
 pub mod discover;
 pub mod elf;
+mod http_auth;
 pub mod input;
 pub mod jlink;
 pub mod keil;
@@ -113,6 +114,7 @@ fn default_epoch() -> u64 {
 #[derive(Clone, Debug, Default)]
 pub struct LogQuery {
     pub after: u64,
+    pub session: Option<String>,
     pub limit: usize,
     pub tail: Option<usize>,
     pub epoch: Option<u64>,
@@ -403,7 +405,11 @@ impl SessionStore {
             let st = self.inner.lock().unwrap();
             let first_mem = st.rows.front().map_or(1, |r| r.id);
             let last = st.rows.back().map_or(0, |r| r.id);
-            let cursor = if q.after > last { 0 } else { q.after };
+            let cursor = if q.after > last || q.session.as_ref().is_some_and(|id| id != &st.id) {
+                0
+            } else {
+                q.after
+            };
             let limit = if q.limit == 0 {
                 DEFAULT_BATCH
             } else {
@@ -708,7 +714,8 @@ impl SessionStore {
             matched_idx += 1;
         }
 
-        let has_more = offset + rows.len() < matched_idx;
+        let next_offset = offset + rows.len();
+        let has_more = next_offset < matched_idx;
         Ok(json!({
             "file": canon_target.file_name().and_then(|s| s.to_str()).unwrap_or(""),
             "path": canon_target.display().to_string(),
@@ -716,6 +723,7 @@ impl SessionStore {
             "limit": limit,
             "total_matched": matched_idx,
             "has_more": has_more,
+            "next_offset": has_more.then_some(next_offset),
             "rows": rows,
         }))
     }
@@ -1433,29 +1441,45 @@ impl Daemon {
         choose_probe_backend(wanted, selector, env.jlink.found, &dll_probes, &prs_probes)
     }
 
-    pub fn set_framing(&self, rtt_framing: Option<&str>, uart_framing: Option<&str>) -> Value {
+    fn save_settings(&self, update: impl FnOnce(&mut AppConfig)) -> io::Result<(PathBuf, AppConfig)> {
         let mut cfg = self.config.lock().unwrap();
-        if let Some(rf) = rtt_framing {
-            cfg.rtt_framing = rf.to_owned();
-        }
-        if let Some(uf) = uart_framing {
-            cfg.uart_framing = uf.to_owned();
-        }
-        let clean = cfg.clone().normalized();
-        *cfg = clean.clone();
-        drop(cfg);
-
+        let mut next = cfg.clone();
+        update(&mut next);
+        let clean = next.normalized();
+        let path = save_config(&clean, Some(&self.config_path))?;
         let rtt_raw = clean.rtt_framing == "raw";
         let uart_raw = clean.uart_framing == "raw";
         self.rtt_raw_framing.store(rtt_raw, Ordering::Relaxed);
         self.telnet.set_raw_mode(rtt_raw);
         self.uart.set_raw_mode(uart_raw);
-        let _ = save_config(&clean, Some(&self.config_path));
-        json!({
+        *cfg = clean.clone();
+        Ok((path, clean))
+    }
+
+    fn remember_connection_config(&self, cfg: AppConfig) {
+        let mut current = self.config.lock().unwrap();
+        let _ = save_config(&cfg, Some(&self.config_path));
+        *current = cfg;
+    }
+
+    pub fn set_framing(
+        &self,
+        rtt_framing: Option<&str>,
+        uart_framing: Option<&str>,
+    ) -> io::Result<Value> {
+        let (_, clean) = self.save_settings(|cfg| {
+            if let Some(rf) = rtt_framing {
+                cfg.rtt_framing = rf.to_owned();
+            }
+            if let Some(uf) = uart_framing {
+                cfg.uart_framing = uf.to_owned();
+            }
+        })?;
+        Ok(json!({
             "ok": true,
             "rtt_framing": clean.rtt_framing,
             "uart_framing": clean.uart_framing,
-        })
+        }))
     }
 
     fn update_probe_symbolizer(&self, cfg: &AppConfig) {
@@ -1655,8 +1679,7 @@ impl Daemon {
         };
         self.stop_demo();
         self.activate_probe_transport(&cfg, rtt_addr)?;
-        *self.config.lock().unwrap() = cfg.clone();
-        let _ = save_config(&cfg, Some(&self.config_path));
+        self.remember_connection_config(cfg);
         self.store.set_label("硬件采集");
         Ok(self.status_json_with_refresh(false))
     }
@@ -1688,8 +1711,7 @@ impl Daemon {
         let port = validate_com_name(port_raw)?;
         self.stop_demo();
         let res = self.activate_uart_transport(port, &cfg);
-        *self.config.lock().unwrap() = cfg.clone();
-        let _ = save_config(&cfg, Some(&self.config_path));
+        self.remember_connection_config(cfg);
         res?;
         self.store.set_label("硬件采集");
         Ok(self.status_json_with_refresh(false))
@@ -1752,8 +1774,7 @@ impl Daemon {
             self.uart.stop();
         }
 
-        *self.config.lock().unwrap() = cfg.clone();
-        let _ = save_config(&cfg, Some(&self.config_path));
+        self.remember_connection_config(cfg);
 
         if ok_count == 0 {
             return Err(errs.join("；"));
@@ -1787,15 +1808,14 @@ impl Daemon {
         let next_dtr = dtr.unwrap_or(cur.dtr);
         let next_rts = rts.unwrap_or(cur.rts);
         self.uart.set_control_lines(next_dtr, next_rts)?;
-        let clean = {
+        {
             let mut cfg = self.config.lock().unwrap();
             cfg.uart_dtr = next_dtr;
             cfg.uart_rts = next_rts;
             let clean = cfg.clone().normalized();
-            *cfg = clean.clone();
-            clean
-        };
-        let _ = save_config(&clean, Some(&self.config_path));
+            let _ = save_config(&clean, Some(&self.config_path));
+            *cfg = clean;
+        }
         Ok(json!({ "ok": true, "uart": self.uart.status() }))
     }
 
@@ -2794,7 +2814,7 @@ fn spawn_demo_feeder(daemon: Arc<Daemon>) {
     });
 }
 
-fn handle_http(mut socket: TcpStream, daemon: &Arc<Daemon>) -> io::Result<()> {
+fn handle_http(mut socket: TcpStream, daemon: &Arc<Daemon>, token: &str) -> io::Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(&mut socket);
@@ -2802,25 +2822,20 @@ fn handle_http(mut socket: TcpStream, daemon: &Arc<Daemon>) -> io::Result<()> {
     if reader.read_line(&mut request_line)? == 0 {
         return Ok(());
     }
-    let mut host = String::new();
-    let mut content_len = 0usize;
+    let mut headers = BTreeMap::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("Host") {
-                host = v.trim().to_owned();
-            } else if k.eq_ignore_ascii_case("Content-Length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0).min(2 * 1024 * 1024);
+            let name = k.to_ascii_lowercase();
+            if matches!(name.as_str(), "host" | "origin" | "content-length" | "content-type" | "authorization")
+                && headers.insert(name, v.trim().to_owned()).is_some()
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate HTTP header"));
             }
         }
-    }
-
-    let mut body_bytes = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body_bytes)?;
     }
 
     let mut parts = request_line.split_whitespace();
@@ -2828,16 +2843,30 @@ fn handle_http(mut socket: TcpStream, daemon: &Arc<Daemon>) -> io::Result<()> {
     let raw_target = parts.next().unwrap_or("");
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
 
-    let host_ok = host == format!("127.0.0.1:{PORT}") || host == format!("localhost:{PORT}");
-    let (status, mime, resp_body) = if !host_ok {
-        ("403 Forbidden", "text/plain", b"Forbidden".to_vec())
-    } else {
-        route_http(method, path, query, &body_bytes, daemon)
+    let header = |name: &str| headers.get(name).map(String::as_str);
+    let (status, mime, resp_body) = match http_auth::authorize(
+        method,
+        header("host").unwrap_or(""),
+        header("origin"),
+        header("content-type"),
+        header("authorization"),
+        token,
+    ) {
+        Err((status, message)) => json_err(status, message),
+        Ok(()) => match header("content-length").unwrap_or("0").parse::<usize>() {
+            Ok(content_len) if content_len <= 2 * 1024 * 1024 => {
+                let mut body = vec![0; content_len];
+                reader.read_exact(&mut body)?;
+                route_http(method, path, query, &body, daemon)
+            }
+            Ok(_) => json_err("413 Payload Too Large", "请求正文过大"),
+            Err(_) => json_err("400 Bad Request", "Content-Length 无效"),
+        },
     };
 
     write!(
         socket,
-        "HTTP/1.0 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.0 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         resp_body.len()
     )?;
     socket.write_all(&resp_body)
@@ -2969,6 +2998,7 @@ fn route_http(
             let tail = params.get("tail").and_then(|s| s.parse::<usize>().ok());
             json_ok(daemon.store.query_page(&LogQuery {
                 after,
+                session: params.get("session").cloned(),
                 limit,
                 tail,
                 epoch,
@@ -3036,7 +3066,9 @@ fn route_http(
         }
         ("GET", "/api/status") => {
             let refresh = params.get("refresh").is_some_and(|v| v == "1" || v == "true");
-            json_ok(daemon.status_json_with_refresh(refresh))
+            let mut status = daemon.status_json_with_refresh(refresh);
+            status["http_auth"] = json!(1);
+            json_ok(status)
         }
         ("GET", "/api/ports") => json_ok(json!({ "ports": list_serial_ports() })),
         ("GET", "/api/probes") => {
@@ -3077,26 +3109,20 @@ fn route_http(
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let rf = v["rtt_framing"].as_str();
             let uf = v["uart_framing"].as_str();
-            json_ok(daemon.set_framing(rf, uf))
+            match daemon.set_framing(rf, uf) {
+                Ok(result) => json_ok(result),
+                Err(e) => json_err("500 Internal Server Error", format!("保存配置失败：{e}")),
+            }
         }
         ("GET", "/api/config") => {
             let cfg = daemon.config.lock().unwrap().clone();
             json_ok(json!({ "path": daemon.config_path.display().to_string(), "config": cfg }))
         }
         ("POST", "/api/config") => match parse_json_body::<AppConfig>(body) {
-            Ok(cfg) => {
-                let clean = cfg.normalized();
-                daemon
-                    .rtt_raw_framing
-                    .store(clean.rtt_framing == "raw", Ordering::Relaxed);
-                daemon.telnet.set_raw_mode(clean.rtt_framing == "raw");
-                daemon.uart.set_raw_mode(clean.uart_framing == "raw");
-                *daemon.config.lock().unwrap() = clean.clone();
-                match save_config(&clean, Some(&daemon.config_path)) {
-                    Ok(p) => json_ok(json!({ "ok": true, "path": p.display().to_string(), "config": clean })),
-                    Err(e) => json_err("500 Internal Server Error", format!("保存配置失败：{e}")),
-                }
-            }
+            Ok(cfg) => match daemon.save_settings(|current| *current = cfg) {
+                Ok((path, clean)) => json_ok(json!({ "ok": true, "path": path.display().to_string(), "config": clean })),
+                Err(e) => json_err("500 Internal Server Error", format!("保存配置失败：{e}")),
+            },
             Err(e) => json_err("400 Bad Request", e),
         },
         ("POST", "/api/connect") => match parse_json_body::<ConnectRequest>(body) {
@@ -3501,9 +3527,10 @@ pub fn http_request(
             "GET {path_and_query} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\n\r\n"
         )?;
     } else {
+        let token = http_auth::load_token()?;
         write!(
             conn,
-            "{method} {path_and_query} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            "{method} {path_and_query} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             payload.len()
         )?;
         conn.write_all(&payload)?;
@@ -3530,8 +3557,16 @@ pub fn fetch(after: u64) -> io::Result<Value> {
     http_request("GET", &format!("/api/logs?after={after}"), None, Duration::from_secs(2))
 }
 
+pub fn daemon_is_ready(timeout: Duration) -> io::Result<bool> {
+    match http_request("GET", "/api/status", None, timeout) {
+        Ok(status) if status["http_auth"].as_u64() == Some(1) => Ok(true),
+        Ok(_) => Err(io::Error::other("本机仍在运行旧版采集服务，请关闭旧版后重试")),
+        Err(_) => Ok(false),
+    }
+}
+
 pub fn ensure_daemon_running() -> io::Result<()> {
-    if http_request("GET", "/api/status", None, Duration::from_millis(600)).is_ok() {
+    if daemon_is_ready(Duration::from_millis(600))? {
         return Ok(());
     }
     let exe = std::env::current_exe()?;
@@ -3570,7 +3605,7 @@ pub fn ensure_daemon_running() -> io::Result<()> {
     })?;
 
     for _ in 0..30 {
-        if http_request("GET", "/api/status", None, Duration::from_millis(300)).is_ok() {
+        if daemon_is_ready(Duration::from_millis(300))? {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
@@ -3579,12 +3614,18 @@ pub fn ensure_daemon_running() -> io::Result<()> {
 }
 
 fn usage() -> &'static str {
-    "trace-capture --check | --mcp | --serve | --demo | [--device STM32...] [--serial SN] [--rtt PORT] [--uart COM3] [--baud 115200] [--out DIR] [--config FILE]"
+    "trace-capture --check | --mcp | --serve | --demo | --browser-url | [--device STM32...] [--serial SN] [--rtt PORT] [--uart COM3] [--baud 115200] [--out DIR] [--config FILE]"
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
     if args == ["--mcp"] {
         return mcp::serve();
+    }
+    if args == ["--browser-url"] {
+        ensure_daemon_running()?;
+        let token = http_auth::load_token()?;
+        println!("http://127.0.0.1:{PORT}/#access={token}");
+        return Ok(());
     }
     if args == ["--check"] {
         let cfg = load_config(None);
@@ -3666,6 +3707,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     }
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT))?;
+    let http_token: Arc<str> = http_auth::load_or_create_token()?.into();
     let label = if demo {
         "模拟采集"
     } else if serve_only && device.is_none() && rtt_telnet.is_none() && uart_port.is_none() {
@@ -3705,8 +3747,9 @@ pub fn run(args: &[String]) -> io::Result<()> {
 
     for conn in listener.incoming().flatten() {
         let d = daemon.clone();
+        let token = http_token.clone();
         thread::spawn(move || {
-            let _ = handle_http(conn, &d);
+            let _ = handle_http(conn, &d, &token);
         });
     }
     Ok(())
@@ -3715,6 +3758,62 @@ pub fn run(args: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_next_offset_and_session_cursor_do_not_skip_logs() {
+        let dir = std::env::temp_dir().join(format!("probedock-page-{}-{}", std::process::id(), now_ms()));
+        let store = SessionStore::new(dir.clone(), "pagination").unwrap();
+        let first_session = store.meta()["session"].as_str().unwrap().to_owned();
+        let text = "x".repeat(4096);
+        for _ in 0..400 {
+            store.push("UART".into(), None, None, text.clone(), false);
+        }
+        let file = format!("{first_session}.jsonl");
+        let first = store.read_session_file(&file, 0, 300, None, None).unwrap();
+        let next = first["next_offset"].as_u64().unwrap() as usize;
+        assert_eq!(next, 192);
+        let second = store.read_session_file(&file, next, 300, None, None).unwrap();
+        assert_eq!(second["rows"][0]["id"], 193);
+        assert_eq!(second["next_offset"], 384);
+        let last = store.read_session_file(&file, 384, 300, None, None).unwrap();
+        assert_eq!(last["rows"].as_array().unwrap().len(), 16);
+        assert!(last["next_offset"].is_null());
+
+        thread::sleep(Duration::from_millis(2));
+        store.mark_session(None, true).unwrap();
+        for _ in 0..25 {
+            store.push("UART".into(), None, None, "next".into(), false);
+        }
+        let query = LogQuery {
+            after: 20,
+            session: Some(first_session),
+            ..Default::default()
+        };
+        let page = store.query_page(&query);
+        assert_eq!(page["rows"][0]["id"], 1);
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_write_failure_leaves_live_config_and_framing_unchanged() {
+        let dir = std::env::temp_dir().join(format!("probedock-settings-{}-{}", std::process::id(), now_ms()));
+        let config_path = dir.join("config.json");
+        fs::create_dir_all(&config_path).unwrap();
+        let daemon = Daemon::start(dir.join("recordings"), Some(config_path.clone()), "settings test").unwrap();
+        assert!(daemon.set_framing(Some("raw"), Some("raw")).is_err());
+        let before = daemon.config.lock().unwrap().clone();
+        assert_eq!(before.rtt_framing, "line");
+        assert_eq!(before.uart_framing, "line");
+        assert!(!daemon.rtt_raw_framing.load(Ordering::Relaxed));
+        fs::remove_dir(&config_path).unwrap();
+        daemon.set_framing(Some("raw"), Some("raw")).unwrap();
+        daemon.set_framing(Some("line"), None).unwrap();
+        let saved = load_config(Some(&config_path));
+        assert_eq!(saved.rtt_framing, "line");
+        assert_eq!(saved.uart_framing, "raw");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn disk_backfill_and_wait_for_log_work() {

@@ -23,10 +23,9 @@ import {
 import "./style.css";
 import { WaveformDock } from "./WaveformDock";
 import {
-  extractTelemetrySamples,
-  feedJustFloatBytes,
-  parseRawHexLogLine,
+  collectTelemetryRows,
   type TelemetrySample,
+  type TelemetryStreams,
 } from "./plotUtils";
 import type {
   AppConfig,
@@ -38,6 +37,7 @@ import type {
   ResolvedLocation,
   Row,
   SessionFileSummary,
+  SessionReadPage,
   SvdPeripheralSummary,
   TargetDiagnosis,
   UnifiedProjectInfo,
@@ -673,7 +673,10 @@ function App() {
   const leftToggleRef = useRef<HTMLButtonElement>(null);
   const rightToggleRef = useRef<HTMLButtonElement>(null);
 
-  const [rows, setRows] = useState<Row[]>([]);
+  const [liveRows, setLiveRows] = useState<Row[]>([]);
+  const [historyRows, setHistoryRows] = useState<Row[] | null>(null);
+  const logViewRevision = useRef(0);
+  const rows = historyRows ?? liveRows;
   const [viewMode, setViewMode] = useState<ViewMode>("split");
   const [timeMode, setTimeMode] = useState<TimeMode>("abs");
   const [channelFilter, setChannelFilter] = useState("ALL");
@@ -720,15 +723,17 @@ function App() {
   const [plotOpen, setPlotOpen] = useState(false);
   const [telemetrySamples, setTelemetrySamples] = useState<TelemetrySample[]>([]);
   const [telemetryTotalCount, setTelemetryTotalCount] = useState(0);
-  const justFloatLeftoverRef = useRef<Uint8Array>(new Uint8Array(0));
+  const telemetryStreamsRef = useRef<TelemetryStreams>(new Map());
 
   const clearTelemetry = useCallback(() => {
     setTelemetrySamples([]);
     setTelemetryTotalCount(0);
-    justFloatLeftoverRef.current = new Uint8Array(0);
+    telemetryStreamsRef.current.clear();
   }, []);
 
   const resumeAutoScroll = useCallback(() => {
+    logViewRevision.current += 1;
+    setHistoryRows(null);
     setAutoScroll(true);
     setAutoScrollPulse((n) => n + 1);
   }, []);
@@ -736,13 +741,25 @@ function App() {
   const replayDialogRef = useRef<HTMLDialogElement>(null);
   const [replayOpen, setReplayOpen] = useState(false);
   const [replaySessions, setReplaySessions] = useState<SessionFileSummary[]>([]);
-  const [replayFile, setReplayFile] = useState("");
-  const [replayRows, setReplayRows] = useState<Row[]>([]);
-  const [replayOffset, setReplayOffset] = useState(0);
-  const [replayTotal, setReplayTotal] = useState(0);
-  const [replayHasMore, setReplayHasMore] = useState(false);
+  const [replayView, setReplayView] = useState<{
+    page: SessionReadPage;
+    source: string;
+    contains: string;
+    previousOffsets: number[];
+  } | null>(null);
   const [replaySource, setReplaySource] = useState("ALL");
   const [replayContains, setReplayContains] = useState("");
+  const [replayLoading, setReplayLoading] = useState(false);
+  const [replayError, setReplayError] = useState("");
+  const replayRequest = useRef(0);
+  const replayPage = replayView?.page;
+  const replayFile = replayPage?.file ?? "";
+  const replayRows = replayPage?.rows ?? [];
+  const replayOffset = replayPage?.offset ?? 0;
+  const replayTotal = replayPage?.total_matched ?? 0;
+  const replayNextOffset = replayPage?.has_more && replayRows.length > 0
+    ? (replayPage.next_offset ?? replayOffset + replayRows.length)
+    : null;
 
   const [busy, setBusy] = useState("");
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
@@ -921,38 +938,17 @@ function App() {
   useEffect(() => {
     const dlg = replayDialogRef.current;
     if (!dlg) return;
-    const onClose = () => setReplayOpen(false);
+    const onClose = () => {
+      replayRequest.current += 1;
+      setReplayLoading(false);
+      setReplayOpen(false);
+    };
     dlg.addEventListener("close", onClose);
     return () => dlg.removeEventListener("close", onClose);
   }, []);
 
   const ingestTelemetryRows = useCallback((incoming: Row[]) => {
-    if (incoming.length === 0) return;
-    const added: TelemetrySample[] = [];
-    const hexChunks: Uint8Array[] = [];
-    for (const r of incoming) {
-      if (r.source === "SYS" || rowDirection(r) === "tx") continue;
-      const hexBytes = parseRawHexLogLine(r.text);
-      if (hexBytes) {
-        hexChunks.push(hexBytes);
-        continue;
-      }
-      const parsed = extractTelemetrySamples(r.text);
-      if (parsed) {
-        added.push({ id: r.id, ts: r.ts, values: parsed });
-      }
-    }
-    if (hexChunks.length > 0) {
-      const jf = feedJustFloatBytes(justFloatLeftoverRef.current, hexChunks);
-      justFloatLeftoverRef.current = jf.leftover;
-      for (const frame of jf.frames) {
-        const values: Record<string, number> = {};
-        frame.forEach((v, idx) => {
-          values[`jf${idx}`] = v;
-        });
-        added.push({ id: incoming[incoming.length - 1].id, ts: Date.now(), values });
-      }
-    }
+    const added = collectTelemetryRows(incoming, telemetryStreamsRef.current);
     if (added.length > 0) {
       setTelemetrySamples((prev) => [...prev, ...added].slice(-4000));
       setTelemetryTotalCount((c) => c + added.length);
@@ -1024,7 +1020,8 @@ function App() {
 
     if (mode === "demo") {
       let idx = 1;
-      setRows([]);
+      setLiveRows([]);
+      setHistoryRows(null);
       clearTelemetry();
       const timer = window.setInterval(() => {
         if (!alive) return;
@@ -1072,7 +1069,7 @@ function App() {
         };
         idx += 1;
         ingestTelemetryRows([nextRow]);
-        setRows((prev) => [...prev, nextRow].slice(-RETAIN));
+        setLiveRows((prev) => [...prev, nextRow].slice(-RETAIN));
       }, 240);
       return () => {
         alive = false;
@@ -1082,7 +1079,9 @@ function App() {
 
     afterRef.current = 0;
     sessionRef.current = "";
-    setRows([]);
+    logViewRevision.current += 1;
+    setLiveRows([]);
+    setHistoryRows(null);
     clearTelemetry();
 
     let logTimer: number | undefined;
@@ -1091,24 +1090,28 @@ function App() {
     const pollLogs = async () => {
       if (!alive) return;
       try {
-        const isInitial = afterRef.current === 0;
+        const isInitial = !sessionRef.current;
         const page = await api.readLogs(
           afterRef.current,
           true,
           isInitial ? 1000 : 500,
-          isInitial ? 1000 : undefined
+          isInitial ? 1000 : undefined,
+          sessionRef.current || undefined
         );
         if (!alive) return;
         if (sessionRef.current && sessionRef.current !== page.session) {
           afterRef.current = 0;
-          setRows([]);
+          logViewRevision.current += 1;
+          setLiveRows([]);
+          setHistoryRows(null);
           clearTelemetry();
         }
         sessionRef.current = page.session;
-        if (page.rows.length > 0) {
-          afterRef.current = page.rows[page.rows.length - 1].id;
-          ingestTelemetryRows(page.rows);
-          setRows((prev) => [...prev, ...page.rows].slice(-RETAIN));
+        const incoming = page.rows.filter((row) => row.id > afterRef.current);
+        if (incoming.length > 0) {
+          afterRef.current = incoming[incoming.length - 1].id;
+          ingestTelemetryRows(incoming);
+          setLiveRows((prev) => [...prev, ...incoming].slice(-RETAIN));
         }
       } catch {
         // Silent retry during polling
@@ -1337,34 +1340,44 @@ function App() {
   const handleToggleFraming = async (which: "rtt" | "uart") => {
     const cur = which === "rtt" ? cfg.rtt_framing ?? "line" : cfg.uart_framing ?? "line";
     const next = cur === "raw" ? "line" : "raw";
-    patchCfg(which === "rtt" ? { rtt_framing: next } : { uart_framing: next });
-    if (mode === "live") {
-      try {
+    const patch = which === "rtt" ? { rtt_framing: next } : { uart_framing: next };
+    if (mode !== "live") {
+      patchCfg(patch);
+    } else {
+      await runAction("framing", async () => {
         await api.setFraming(
           which === "rtt" ? next : undefined,
           which === "uart" ? next : undefined
         );
+        setCfg((current) => ({ ...current, ...patch }));
         await refreshStatus(false, false);
-      } catch {}
+      });
     }
   };
 
   const handleLoadEarlierDisk = () =>
     runAction("diskBackfill", async () => {
-      if (mode !== "live") return;
-      const earliest = rows[0]?.id ?? daemonStatus?.session.first ?? 1;
+      const session = sessionRef.current;
+      if (mode !== "live" || !session) return;
+      const earliest = rows[0]?.id ?? 1;
       if (earliest <= 1) {
         setBannerMsg({ kind: "ok", text: "已在最顶部（第 1 条日志）" });
         return;
       }
-      const queryAfter = Math.max(0, earliest - 401);
-      const page = await api.readLogs(queryAfter, true, 400);
-      const older = page.rows.filter((r) => r.id < earliest);
+      const revision = logViewRevision.current;
+      let after = Math.max(0, earliest - 401);
+      const older: Row[] = [];
+      while (after < earliest - 1) {
+        const page = await api.readLogs(after, true, earliest - after - 1, undefined, session);
+        if (logViewRevision.current !== revision || page.session !== session) return;
+        const chunk = page.rows.filter((row) => row.id > after && row.id < earliest);
+        if (!chunk.length) break;
+        older.push(...chunk);
+        after = chunk[chunk.length - 1].id;
+      }
       if (older.length > 0) {
-        setRows((prev) => {
-          const seen = new Set(prev.map((r) => r.id));
-          return [...older.filter((r) => !seen.has(r.id)), ...prev];
-        });
+        setHistoryRows([...older, ...rows].slice(0, RETAIN));
+        setAutoScroll(false);
         setBannerMsg({
           kind: "ok",
           text: `从磁盘回填 ${older.length} 条更早日志 (#${older[0].id}..#${older[older.length - 1].id})`,
@@ -1376,26 +1389,40 @@ function App() {
     file: string,
     offset: number,
     srcFilter = replaySource,
-    txtFilter = replayContains
+    txtFilter = replayContains,
+    previousOffsets: number[] = []
   ) => {
-    const page = await api.readSessionFile(
-      file,
-      offset,
-      300,
-      srcFilter === "ALL" ? undefined : srcFilter,
-      txtFilter.trim() || undefined
-    );
-    setReplayFile(page.file);
-    setReplayOffset(page.offset);
-    setReplayTotal(page.total_matched);
-    setReplayHasMore(page.has_more);
-    setReplayRows(page.rows);
+    const request = ++replayRequest.current;
+    setReplayLoading(true);
+    setReplayError("");
+    try {
+      const page = await api.readSessionFile(
+        file,
+        offset,
+        300,
+        srcFilter === "ALL" ? undefined : srcFilter,
+        txtFilter.trim() || undefined
+      );
+      if (replayRequest.current === request) {
+        setReplayView({ page, source: srcFilter, contains: txtFilter, previousOffsets });
+      }
+    } catch (error) {
+      if (replayRequest.current === request) {
+        setReplayError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (replayRequest.current === request) setReplayLoading(false);
+    }
   };
 
   const openReplayModal = () =>
     runAction("replayOpen", async () => {
       const list = await api.listSessions();
       setReplaySessions(list.sessions);
+      setReplayView(null);
+      setReplaySource("ALL");
+      setReplayContains("");
+      setReplayError("");
       setReplayOpen(true);
       if (list.sessions.length > 0) {
         const chosen = list.sessions[0].file;
@@ -3000,7 +3027,7 @@ function App() {
                   }
                 }}
               >
-                {autoScroll ? "自动滚屏" : "锁定屏幕"}
+                {historyRows ? "返回实时" : autoScroll ? "自动滚屏" : "锁定屏幕"}
               </button>
 
               {mode === "live" && (rows[0]?.id ?? 1) > 1 && (
@@ -3018,6 +3045,7 @@ function App() {
               <button
                 type="button"
                 className="btn xs"
+                disabled={busy === "replayOpen"}
                 title="历史录制回放"
                 onClick={() => void openReplayModal()}
               >
@@ -3028,10 +3056,12 @@ function App() {
                 type="button"
                 className="btn xs"
                 onClick={() => {
-                  setRows([]);
+                  logViewRevision.current += 1;
+                  setLiveRows([]);
+                  setHistoryRows(null);
                   clearTelemetry();
-                  if (daemonStatus?.session.last) {
-                    afterRef.current = daemonStatus.session.last;
+                  if (daemonStatus?.session.session === sessionRef.current) {
+                    afterRef.current = Math.max(afterRef.current, daemonStatus.session.last);
                   }
                 }}
               >
@@ -3865,6 +3895,9 @@ function App() {
             </span>
           </div>
 
+          {replayError && <div role="alert" className="inline-err-bar">{replayError}</div>}
+          {replayLoading && <div role="status" className="hint-line">正在读取录制…</div>}
+
           <div className="replay-grid">
             <div className="replay-list" role="region" aria-label="会话录制文件列表">
               {replaySessions.length === 0 ? (
@@ -3924,30 +3957,36 @@ function App() {
             <button
               type="button"
               className="btn xs"
-              disabled={!replayFile || replayOffset <= 0}
-              onClick={() =>
+              disabled={replayLoading || !replayView?.previousOffsets.length}
+              onClick={() => {
+                if (!replayView?.previousOffsets.length) return;
+                const { previousOffsets, source, contains } = replayView;
                 void loadReplayPage(
                   replayFile,
-                  Math.max(0, replayOffset - 300),
-                  replaySource,
-                  replayContains
-                )
-              }
+                  previousOffsets[previousOffsets.length - 1],
+                  source,
+                  contains,
+                  previousOffsets.slice(0, -1)
+                );
+              }}
             >
               ← 上一页
             </button>
             <button
               type="button"
               className="btn xs"
-              disabled={!replayFile || !replayHasMore}
-              onClick={() =>
+              disabled={replayLoading || replayNextOffset === null}
+              onClick={() => {
+                if (!replayView || replayNextOffset === null) return;
+                const { previousOffsets, source, contains } = replayView;
                 void loadReplayPage(
                   replayFile,
-                  replayOffset + 300,
-                  replaySource,
-                  replayContains
-                )
-              }
+                  replayNextOffset,
+                  source,
+                  contains,
+                  [...previousOffsets, replayOffset]
+                );
+              }}
             >
               下一页 →
             </button>

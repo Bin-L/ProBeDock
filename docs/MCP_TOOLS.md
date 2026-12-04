@@ -66,7 +66,7 @@ args = ["--mcp"]
 | 工具名 | 作用 | 主要参数 |
 | :--- | :--- | :--- |
 | `send_input` | 向 RTT Down 通道或 UART TX 发送文本或 HEX 字节流（写入带 `direction: "tx"` 的交互日志） | `target`* (`rtt` / `uart`), `channel`, `text`, `hex`, `line_ending` |
-| `read_logs` | 按游标正序/尾部读取日志（超出 4000 行内存环自动回读磁盘 JSONL，`compact=1` 带 `[#id UART TX]`/`RX` 标签） | `after`, `limit`, `tail`, `epoch`, `source`, `channel`, `contains`, `raw`, `compact` |
+| `read_logs` | 按游标正序或尾部读取日志。超出 4000 行内存环时自动回读 JSONL，`compact=1` 带 `[#id UART TX]` 或 `RX` 标签。将 `session` 随游标提交，跨会话时从新会话首条开始。 | `after`, `session`, `limit`, `tail`, `epoch`, `source`, `channel`, `contains`, `raw`, `compact` |
 | `wait_for_log` | 阻塞等待新日志匹配字符串或正则，超时返回最近日志 | `pattern`*, `regex`, `after`, `source`, `epoch`, `timeout_ms` |
 | `expect_logs` | HIL 时序断言：按序等待期望模式（`source="UART"/"RTT"` 仅匹配设备 `RX` 行不误触上位机 `TX` 回显），命中 `fail_patterns` 立刻中止，超时自动抓死机现场 | `pattern`, `patterns`, `fail_patterns`, `regex`, `after`, `source`, `epoch`, `timeout_ms`, `on_timeout_diagnose` |
 | `summarize_logs` | 归一聚类高频重复日志模板，统计报错/警告条数，节省上下文 Token | `epoch`, `source`, `limit` |
@@ -74,7 +74,7 @@ args = ["--mcp"]
 | `snapshot` | 一次聚合当前连接状态、最新日志摘要、Flash/RAM 统计与在线诊断结论 | `tail` |
 | `mark_session` | 在日志中手动插入新 Epoch 分隔标记，或切换到全新 `.jsonl` 录制文件 | `tag`, `new_session` |
 | `list_sessions` | 列出recordings 目录中的历史 `.jsonl` 会话录制文件 | 无 |
-| `read_session_file` | 分页检索指定历史 `.jsonl` 录制文件内容 | `file`*, `offset`, `limit`, `source`, `contains` |
+| `read_session_file` | 分页检索历史录制。后续请求将返回的 `next_offset` 作为 `offset`，值为 `null` 时停止。 | `file`*, `offset`, `limit`, `source`, `contains` |
 
 ### 五、内存、符号、SVD 与硬件调试（12 个）
 | 工具名 | 作用 | 主要参数 |

@@ -39,10 +39,4 @@ const singleHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8
 for (const htmlName of ["ProbeDock.html", "Tracebench.html"]) {
   fs.writeFileSync(path.join(outDir, htmlName), singleHtml, "utf8");
 }
-const deliveryDir = path.join(root, "target", "delivery");
-if (fs.existsSync(deliveryDir)) {
-  for (const htmlName of ["ProbeDock.html", "Tracebench.html"]) {
-    fs.writeFileSync(path.join(deliveryDir, htmlName), singleHtml, "utf8");
-  }
-}
 console.log(`Built dist/ProbeDock.html (${singleHtml.length} bytes)`);

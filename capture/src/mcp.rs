@@ -211,6 +211,7 @@ fn tools_schema() -> Value {
                     "type": "object",
                     "properties": {
                         "after": {"type": "integer", "minimum": 0},
+                        "session": {"type": "string", "description": "Session returned with the last cursor; if it changed, the read starts at the new session's first row."},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
                         "tail": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Return the newest N matching lines instead of starting forward from after."},
                         "epoch": {"type": "integer", "minimum": 1},
@@ -637,6 +638,9 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 "/api/logs?after={}",
                 args.get("after").and_then(Value::as_u64).unwrap_or(0)
             );
+            if let Some(session) = args.get("session").and_then(Value::as_str) {
+                qs.push_str(&format!("&session={}", percent_encode(session)));
+            }
             if let Some(lim) = args.get("limit").and_then(Value::as_u64) {
                 qs.push_str(&format!("&limit={lim}"));
             }

@@ -13,7 +13,7 @@ fn daemon_recordings_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn ensure_daemon(app: &tauri::AppHandle) -> Result<(), String> {
-    if trace_capture::http_request("GET", "/api/status", None, Duration::from_millis(500)).is_ok() {
+    if trace_capture::daemon_is_ready(Duration::from_millis(500)).map_err(|e| e.to_string())? {
         return Ok(());
     }
     let out = daemon_recordings_dir(app)?;
@@ -41,9 +41,7 @@ fn ensure_daemon(app: &tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| format!("启动后台采集服务失败：{e}"))?;
 
     for _ in 0..30 {
-        if trace_capture::http_request("GET", "/api/status", None, Duration::from_millis(300))
-            .is_ok()
-        {
+        if trace_capture::daemon_is_ready(Duration::from_millis(300)).map_err(|e| e.to_string())? {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -97,6 +95,7 @@ async fn list_serial_ports() -> Result<Value, String> {
 #[tauri::command]
 async fn read_logs(
     after: u64,
+    session: Option<String>,
     epoch: Option<u64>,
     source: Option<String>,
     channel: Option<u32>,
@@ -107,6 +106,9 @@ async fn read_logs(
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut qs = format!("/api/logs?after={after}");
+        if let Some(session) = session {
+            qs.push_str(&format!("&session={}", pct_encode(&session)));
+        }
         if let Some(lim) = limit {
             qs.push_str(&format!("&limit={lim}"));
         }

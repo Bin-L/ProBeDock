@@ -23,14 +23,49 @@ declare global {
 
 export const isDesktop = (): boolean => Boolean(window.__TAURI__);
 
+const browserAccessKey = "probedock.httpAccess";
+const browserHostedByCapture = () =>
+  location.protocol === "http:" &&
+  (location.hostname === "127.0.0.1" || location.hostname === "localhost") &&
+  location.port === "37651";
+
+function readBrowserAccess(): string | null {
+  if (!browserHostedByCapture() || isDesktop()) return null;
+  const access = new URLSearchParams(location.hash.slice(1)).get("access");
+  if (access && /^[a-f0-9]{64}$/i.test(access)) {
+    history.replaceState(history.state, "", location.pathname + location.search);
+    try { sessionStorage.setItem(browserAccessKey, access); } catch {}
+    return access;
+  }
+  try { return sessionStorage.getItem(browserAccessKey); } catch { return null; }
+}
+
+let browserAccess = typeof window === "undefined" ? null : readBrowserAccess();
+if (typeof window !== "undefined" && browserHostedByCapture() && !isDesktop()) {
+  window.addEventListener("hashchange", () => {
+    if (new URLSearchParams(location.hash.slice(1)).has("access")) {
+      browserAccess = readBrowserAccess();
+    }
+  });
+}
+
 async function httpJson<T>(url: string, init?: RequestInit, timeoutMs = 10000): Promise<T> {
-  if (!isDesktop() && location.port !== "37651") {
+  if (!isDesktop() && !browserHostedByCapture()) {
     throw new Error("请启动采集服务并打开 http://127.0.0.1:37651");
+  }
+  const headers = new Headers(init?.headers);
+  if ((init?.method ?? "GET").toUpperCase() !== "GET") {
+    if (!browserAccess) {
+      throw new Error("请运行 trace-capture --browser-url，并用输出的地址打开浏览器工作台。");
+    }
+    headers.set("Authorization", "Bearer " + browserAccess);
+    headers.set("Content-Type", "application/json");
   }
   const resp = await fetch(url, {
     cache: "no-store",
     signal: AbortSignal.timeout(timeoutMs),
     ...init,
+    headers,
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -57,18 +92,26 @@ export const api = {
     return httpJson("/api/ports", undefined, 4000);
   },
 
-  async readLogs(after: number, raw = true, limit = 400, tail?: number): Promise<LogPage> {
+  async readLogs(
+    after: number,
+    raw = true,
+    limit = 400,
+    tail?: number,
+    session?: string
+  ): Promise<LogPage> {
     if (isDesktop()) {
       return window.__TAURI__!.core.invoke<LogPage>("read_logs", {
         after,
         raw,
         limit,
         tail: tail ?? null,
+        session: session ?? null,
       });
     }
     const tailQs = tail !== undefined ? `&tail=${tail}` : "";
+    const sessionQs = session ? `&session=${encodeURIComponent(session)}` : "";
     return httpJson<LogPage>(
-      `/api/logs?after=${after}&limit=${limit}${tailQs}${raw ? "&raw=1" : ""}`,
+      `/api/logs?after=${after}&limit=${limit}${tailQs}${sessionQs}${raw ? "&raw=1" : ""}`,
       undefined,
       4000
     );

@@ -32,21 +32,25 @@
    - **`build.rs` / `keil.rs`**：统一工程识别与构建输出解析器（Keil UV4、CMake File API `codemodel-v2`、CMSIS `cbuild`、IAR `iarbuild`、Rust `Cargo`）。
    - **`elf.rs` / `svd.rs`**：基于 `object` + `addr2line` + `gimli` 的 ELF/AXF 符号和行号提取，以及基于 `svd-parser` 的 CMSIS-SVD 派生外设与寄存器位域解码。
 2. **桌面壳（`src-tauri/`）**：
-   - [Cargo.toml](file:///g:/company/00-data/RTT/workbench/src-tauri/Cargo.toml) 直接定义 `[[bin]] name = "ProbeDock"`；[main.rs](file:///g:/company/00-data/RTT/workbench/src-tauri/src/main.rs) 将前端打包产物静态内嵌，通过 `ensure_daemon()` 优先复用同目录 `trace-capture.exe --serve`，找不到时以自身 `--capture --serve` 兜底启动，`read_logs` 支持透传 `limit` 与 `tail`。
-   - 为避免重打包兼容性问题，[tauri.conf.json](file:///g:/company/00-data/RTT/workbench/src-tauri/tauri.conf.json) 中配置了原生对话框、WebView2 CSP 与 `ProbeDock.html` 资源打包。
+   - [Cargo.toml](../src-tauri/Cargo.toml) 直接定义 `[[bin]] name = "ProbeDock"`；[main.rs](../src-tauri/src/main.rs) 将前端打包产物静态内嵌，通过 `ensure_daemon()` 优先复用同目录 `trace-capture.exe --serve`，找不到时以自身 `--capture --serve` 兜底启动，`read_logs` 支持透传 `limit` 与 `tail`。
+   - 为避免重打包兼容性问题，[tauri.conf.json](../src-tauri/tauri.conf.json) 中配置了原生对话框、WebView2 CSP 与 `ProbeDock.html` 资源打包。
 3. **前端工作台（`src/`）**：
-   - [main.tsx](file:///g:/company/00-data/RTT/workbench/src/main.tsx)：顶层连接栏、可折叠动作条、左右悬浮覆盖配置/检查器抽屉、`MemoLogRow` + 虚拟化 `LogStreamPane`（前缀和偏移 + 行高缓存 + `ResizeObserver` 护栏 + 按当前视图剪枝 `filterRows` + 链式非重入轮询 + 首帧 `tail=1000`）、`↗ 发送` / `↙ 接收` 行标记、以及右上角自动消退通知栈。
-   - [WaveformDock.tsx](file:///g:/company/00-data/RTT/workbench/src/WaveformDock.tsx) & [plotUtils.ts](file:///g:/company/00-data/RTT/workbench/src/plotUtils.ts)：Canvas 多通道示波器渲染引擎，支持 `叠加 / 分轨 / 共享Y轴` 三模式、图例悬停高亮、`全显` 一键恢复、平直线防遮挡错开、不可变 `frozenSamples` 暂停快照（跨 `4000` 点环形淘汰依然定格并精确计数）、零分配 `summarizeTelemetrySeries`，以及 `collectChannelPoints` 对窗口外孤立单点的过滤。
+   - [main.tsx](../src/main.tsx)：顶层连接栏、可折叠动作条、左右悬浮覆盖配置/检查器抽屉、`MemoLogRow` + 虚拟化 `LogStreamPane`（前缀和偏移 + 行高缓存 + `ResizeObserver` 护栏 + 按当前视图剪枝 `filterRows` + 链式非重入轮询 + 首帧 `tail=1000`）、`↗ 发送` / `↙ 接收` 行标记、以及右上角自动消退通知栈。
+   - [WaveformDock.tsx](../src/WaveformDock.tsx) & [plotUtils.ts](../src/plotUtils.ts)：Canvas 多通道示波器渲染引擎，支持 `叠加 / 分轨 / 共享Y轴` 三模式、图例悬停高亮、`全显` 一键恢复、平直线防遮挡错开、不可变 `frozenSamples` 暂停快照（跨 `4000` 点环形淘汰依然定格并精确计数）、零分配 `summarizeTelemetrySeries`，以及 `collectChannelPoints` 对窗口外孤立单点的过滤。
 
 ---
 
 ## 本地 HTTP API 一览（`127.0.0.1:37651`）
 
+写请求使用 `Content-Type: application/json` 和 `Authorization: Bearer <token>`。带 `Origin` 的请求须来自当前回环地址。令牌生成后保存在当前用户的数据目录中，Windows 上为 `%LOCALAPPDATA%\Tracebench\http-token`。桌面端与 MCP 自动读取，浏览器通过 `--browser-url` 获得会话凭据。
+
+实时日志增量读取时，将上次返回的 `session` 随 `after` 一起提交。会话变化时，服务从新会话首条开始读取。历史回放用 `next_offset` 续页，响应受行数和字节数共同限制，`null` 表示已到末页。
+
 ### 状态、日志与会话
 - `GET /`：返回内置单文件网页版 `ProbeDock.html`
 - `GET /api/status`（可选 `?refresh=1`）：返回环境探测、配置、探针、RTT 通道与当前 Epoch
 - `GET /api/ports` / `GET /api/probes`：枚举可用串口 / 在线探针
-- `GET /api/logs`：按游标读取日志（支持 `after`, `limit`, `tail`, `epoch`, `source`, `channel`, `contains`, `raw`, `compact`）
+- `GET /api/logs`：按游标读取日志（支持 `after`, `session`, `limit`, `tail`, `epoch`, `source`, `channel`, `contains`, `raw`, `compact`）
 - `GET /api/logs/summarize` / `GET /api/logs/compare`：日志模板汇总与跨 Epoch 对比
 - `GET /api/wait` / `POST /api/expect` / `POST /api/snapshot`：日志模式等待、序列断言与全局快照
 - `GET /api/sessions` / `GET /api/sessions/read` / `POST /api/session/mark`：历史 `.jsonl` 列举、分页回放与插入 Epoch 标记

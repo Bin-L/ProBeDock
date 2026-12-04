@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   clampViewWindow,
   collectChannelPoints,
+  collectTelemetryRows,
   computeSeriesRange,
   extractTelemetrySamples,
   feedJustFloatBytes,
@@ -10,6 +11,7 @@ import {
   parseRawHexLogLine,
   summarizeTelemetrySeries,
   telemetryToCsv,
+  type TelemetryStreams,
 } from "../src/plotUtils.ts";
 
 describe("plotUtils", () => {
@@ -64,6 +66,23 @@ describe("plotUtils", () => {
     assert.equal(r2.frames[0].length, 2);
     assert.ok(Math.abs(r2.frames[0][0] - 1.25) < 1e-5);
     assert.ok(Math.abs(r2.frames[0][1] - -3.5) < 1e-5);
+  });
+
+  it("isolates interleaved JustFloat fragments and discards residue at an epoch change", () => {
+    const streams: TelemetryStreams = new Map();
+    assert.deepEqual(collectTelemetryRows([
+      { id: 1, ts: 101, epoch: 1, source: "UART", text: "HEX 00 00 | .." },
+      { id: 2, ts: 102, epoch: 1, source: "RTT", channel: 1, text: "HEX 00 00 00 40 00 00 80 7F | ........" },
+      { id: 3, ts: 103, epoch: 1, source: "RTT", channel: 0, text: "HEX 00 00 | .." },
+    ], streams), [
+      { id: 2, ts: 102, values: { "RTT#1.jf0": 2 } },
+    ]);
+    assert.deepEqual(collectTelemetryRows([
+      { id: 4, ts: 104, epoch: 1, source: "UART", text: "HEX 80 3F 00 00 80 7F | ......" },
+      { id: 5, ts: 105, epoch: 2, source: "RTT", channel: 0, text: "HEX 80 3F 00 00 80 7F | ......" },
+    ], streams), [
+      { id: 4, ts: 104, values: { "UART.jf0": 1 } },
+    ]);
   });
 
   it("summarizes series and exports CSV", () => {

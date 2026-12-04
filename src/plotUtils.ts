@@ -1,7 +1,38 @@
+import type { Row } from "./types";
+
 export interface TelemetrySample {
   id: number;
   ts: number;
   values: Record<string, number>;
+}
+
+export type TelemetryStreams = Map<string, { epoch?: number; leftover: Uint8Array }>;
+
+export function collectTelemetryRows(rows: readonly Row[], streams: TelemetryStreams): TelemetrySample[] {
+  const samples: TelemetrySample[] = [];
+  for (const row of rows) {
+    if (row.source === "SYS" || row.direction === "tx") continue;
+    const stream = row.channel === undefined ? row.source : `${row.source}#${row.channel}`;
+    const bytes = parseRawHexLogLine(row.text);
+    if (!bytes) {
+      streams.delete(stream);
+      const values = extractTelemetrySamples(row.text);
+      if (values) samples.push({ id: row.id, ts: row.ts, values });
+      continue;
+    }
+    const previous = streams.get(stream);
+    const { frames, leftover } = feedJustFloatBytes(
+      previous && previous.epoch === row.epoch ? previous.leftover : new Uint8Array(0),
+      [bytes]
+    );
+    if (leftover.length) streams.set(stream, { epoch: row.epoch, leftover });
+    else streams.delete(stream);
+    for (const frame of frames) {
+      const values = Object.fromEntries(frame.map((value, i) => [`${stream}.jf${i}`, value]));
+      samples.push({ id: row.id, ts: row.ts, values });
+    }
+  }
+  return samples;
 }
 
 const FIREWATER_RE =

@@ -85,6 +85,8 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 ### 方式二：命令行独立启动 / 浏览器访问
 后台守护进程固定监听 `http://127.0.0.1:37651`（同一时刻仅运行一个实例）：
 
+直接打开普通地址可以查看状态和日志。需要在浏览器修改设置或操作设备时，运行 `.\trace-capture.exe --browser-url`，在本机打开输出的地址。该地址包含访问令牌，请按凭据保管。桌面端和 MCP 会自动读取同一 Windows 用户的本机凭据。
+
 ```powershell
 .\trace-capture.exe --check                              # 打印探测到的 J-Link DLL / Keil / CubeCLT / USB 探针与串口
 .\trace-capture.exe --serve                              # 启动后台待命服务（搭配浏览器或 ProbeDock.html 使用）
