@@ -1,5 +1,7 @@
 use crate::discover::discover_jlink;
 use crate::elf::{resolve_rtt_address, ElfSymbolizer, ResolvedLocation};
+use crate::protection::{self, ProtectionReport};
+use crate::{firmware, progress};
 use libloading::{Library, Symbol};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -175,6 +177,7 @@ pub struct FlashResult {
     pub up_channels: Vec<RttChannelInfo>,
     pub down_channels: Vec<RttChannelInfo>,
     pub duration_ms: u64,
+    pub protection: Option<ProtectionReport>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -220,6 +223,10 @@ pub struct FlashParams {
     pub map_path: Option<PathBuf>,
     pub explicit_rtt_addr: Option<u32>,
     pub force: bool,
+    /// 芯片已加读保护时自动解除（会全片擦除）。
+    pub unlock_protection: bool,
+    /// 烧录并校验后加读保护 Level 1，随后断开调试器。
+    pub lock_after: bool,
     pub connect: JLinkConnectParams,
 }
 
@@ -236,10 +243,76 @@ pub enum JLinkEvent {
     Epoch {
         text: String,
     },
+    /// 内核复位标志置位，且不是上位机触发的。
+    CoreReset,
     ChannelsChanged {
         up: Vec<RttChannelInfo>,
         down: Vec<RttChannelInfo>,
     },
+}
+
+/// 已有连接能否直接用于新的烧录请求；不能时返回原因。不核对就会把固件烧到另一块板子上。
+pub fn connection_mismatch(active: &JLinkConnectParams, want: &JLinkConnectParams) -> Option<String> {
+    if !active.device.trim().eq_ignore_ascii_case(want.device.trim()) {
+        return Some(format!("芯片型号 {} → {}", active.device, want.device));
+    }
+    if !active.interface.eq_ignore_ascii_case(&want.interface) {
+        return Some(format!("调试接口 {} → {}", active.interface, want.interface));
+    }
+    if want.speed_khz != 0 && active.speed_khz != want.speed_khz {
+        return Some(format!("接口速度 {} → {} kHz", active.speed_khz, want.speed_khz));
+    }
+    match want.serial_number {
+        Some(sn) if sn > 0 && active.serial_number != Some(sn) => Some(format!(
+            "探针序列号 {} → {sn}",
+            active.serial_number.map_or("未知".to_owned(), |s| s.to_string())
+        )),
+        _ => None,
+    }
+}
+
+/// 最近一次成功烧录的身份。.bin 没有自带地址，基址不同就是不同的烧录内容。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlashIdentity {
+    device: String,
+    base_addr: Option<u32>,
+    sha256: String,
+}
+
+impl FlashIdentity {
+    pub fn new(params: &FlashParams, sha256: Option<&String>) -> Option<Self> {
+        let is_bin = params
+            .firmware_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("bin"));
+        Some(Self {
+            device: params.connect.device.trim().to_ascii_uppercase(),
+            base_addr: is_bin.then_some(params.base_addr),
+            sha256: sha256?.clone(),
+        })
+    }
+}
+
+/// 决定能否跳过擦写：既要与上次成功烧录的固件相同，也要回读确认芯片内容没被别的工具或换板改变。
+pub fn can_skip_flash(
+    force: bool,
+    last: Option<&FlashIdentity>,
+    wanted: Option<&FlashIdentity>,
+    segments: &[firmware::Segment],
+    read: impl FnMut(u32, usize) -> Result<Vec<u8>, String>,
+) -> bool {
+    !force && wanted.is_some() && last == wanted && firmware::matches_target(segments, read)
+}
+
+type FlashProgressCb = unsafe extern "C" fn(*const c_char, *const c_char, c_int);
+
+unsafe extern "C" fn on_flash_progress(action: *const c_char, _prog: *const c_char, percent: c_int) {
+    let stage = if action.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(action).to_string_lossy().trim().to_owned()
+    };
+    progress::update(&stage, u8::try_from(percent).ok());
 }
 
 struct DllApi {
@@ -279,10 +352,21 @@ struct DllApi {
     swo_enable_target: Option<unsafe extern "C" fn(u32, u32, u32, u32) -> c_int>,
     swo_disable_target: Option<unsafe extern "C" fn(u32) -> c_int>,
     swo_read_stimulus: Option<unsafe extern "C" fn(c_int, *mut u8, u32) -> c_int>,
+    set_flash_progress: Option<unsafe extern "C" fn(Option<FlashProgressCb>)>,
+    set_unsecure_hook: Option<unsafe extern "C" fn(Option<UnsecureDialogCb>)>,
     download_file: unsafe extern "C" fn(*const c_char, u32) -> c_int,
     rtt_control: unsafe extern "C" fn(c_int, *mut c_void) -> c_int,
     rtt_read: unsafe extern "C" fn(c_int, *mut u8, c_int) -> c_int,
     rtt_write: unsafe extern "C" fn(c_int, *const u8, c_int) -> c_int,
+}
+
+type UnsecureDialogCb = unsafe extern "C" fn(*const c_char, *const c_char, u32) -> c_int;
+
+/// 连接受保护的芯片时，DLL 会询问是否解锁（即全片擦除）。这里一律回答“否”：
+/// 是否擦除只由用户的烧录选项决定，后台服务也不能被弹窗卡住。
+unsafe extern "C" fn refuse_unsecure(_title: *const c_char, _msg: *const c_char, _flags: u32) -> c_int {
+    const DLG_BUTTON_NO: c_int = 1 << 1;
+    DLG_BUTTON_NO
 }
 
 unsafe extern "C" fn noop_log(_msg: *const c_char) {}
@@ -366,6 +450,14 @@ impl DllApi {
                     .get::<unsafe extern "C" fn(c_int, *mut u8, u32) -> c_int>(b"JLINKARM_SWO_ReadStimulus\0")
                     .ok()
                     .map(|s| *s),
+                set_flash_progress: lib
+                    .get::<unsafe extern "C" fn(Option<FlashProgressCb>)>(b"JLINK_SetFlashProgProgressCallback\0")
+                    .ok()
+                    .map(|s| *s),
+                set_unsecure_hook: lib
+                    .get::<unsafe extern "C" fn(Option<UnsecureDialogCb>)>(b"JLINK_SetHookUnsecureDialog\0")
+                    .ok()
+                    .map(|s| *s),
                 download_file: sym!(b"JLINK_DownloadFile\0", unsafe extern "C" fn(*const c_char, u32) -> c_int),
                 rtt_control: sym!(b"JLINK_RTTERMINAL_Control\0", unsafe extern "C" fn(c_int, *mut c_void) -> c_int),
                 rtt_read: sym!(b"JLINK_RTTERMINAL_Read\0", unsafe extern "C" fn(c_int, *mut u8, c_int) -> c_int),
@@ -423,6 +515,9 @@ impl DllApi {
     }
 
     fn disable_dialogs(&self) {
+        if let Some(set_hook) = self.set_unsecure_hook {
+            unsafe { set_hook(Some(refuse_unsecure)) };
+        }
         for cmd in [
             "SilentUpdateFW",
             "SuppressInfoUpdateFW",
@@ -688,19 +783,9 @@ impl DllApi {
     }
 
     fn freeze_stm32_watchdogs(&self, device_hint: Option<&str>) {
-        // Prevent STM32F2/F4/F7 IWDG/WWDG hardware timers from resetting the MCU while halted in a debugger.
-        if !device_hint.is_some_and(Self::is_stm32f2_f4_f7) {
-            return;
-        }
-        const DBGMCU_APB1_FZ: u32 = 0xE004_2008;
-        const DBG_WWDG_STOP: u32 = 1 << 11;
-        const DBG_IWDG_STOP: u32 = 1 << 12;
-        let mask = DBG_WWDG_STOP | DBG_IWDG_STOP;
-        if let Ok(cur) = self.read_mem_u32(DBGMCU_APB1_FZ) {
-            if (cur & mask) != mask {
-                let _ = self.write_mem_u32(DBGMCU_APB1_FZ, cur | mask);
-            }
-        }
+        freeze_stm32_watchdogs(device_hint, &mut |a| self.read_mem_u32(a), &mut |a, v| {
+            self.write_mem_u32(a, v)
+        });
     }
 
     fn read_mem_with_width(&self, addr: u32, len: usize, width: u32) -> Result<Vec<u8>, String> {
@@ -717,7 +802,11 @@ impl DllApi {
         if n < 0 {
             return Err(format!("读取内存 0x{addr:08X} ({clamped}B) 失败 (code {n})"));
         }
-        buf.truncate(n as usize);
+        // 不同 DLL 版本的返回值可能按字节或按访问单元计数，读满时都应返回完整数据。
+        let n = n as usize;
+        if n.saturating_mul(w.max(1) as usize) != clamped {
+            buf.truncate(n);
+        }
         Ok(buf)
     }
 
@@ -821,60 +910,10 @@ impl DllApi {
         self.read_current_pc()
     }
 
-    fn is_armv8m(&self) -> bool {
-        self.read_mem_u32(0xE000_ED00)
-            .map(|id| {
-                let part = (id >> 4) & 0xFFF;
-                matches!(part, 0xD20..=0xD23)
-            })
-            .unwrap_or(false)
-    }
-
-    fn max_dwt_comparators(&self) -> Result<u32, String> {
-        // Enable CoreDebug.DEMCR.TRCENA (bit 24) so DWT peripheral responds.
-        let demcr = self.read_mem_u32(0xE000_EDFC).unwrap_or(0);
-        self.write_mem_u32(0xE000_EDFC, demcr | (1 << 24))?;
-        let dwt_ctrl = self.read_mem_u32(0xE000_1000)?;
-        let num_comp = (dwt_ctrl >> 28) & 0xF;
-        if num_comp == 0 {
-            return Err("当前目标核 DWT 模块未实现硬件观察点比较器 (NUMCOMP=0)".into());
-        }
-        Ok(num_comp)
-    }
-
-    fn set_dwt_watchpoint(
-        &self,
-        slot: u32,
-        addr: u32,
-        access: &str,
-        size_bytes: u32,
-    ) -> Result<WatchpointInfo, String> {
-        let num_comp = self.max_dwt_comparators()?;
-        if slot >= num_comp {
-            return Err(format!("DWT 观察点槽位 #{slot} 超出芯片上限 ({num_comp})"));
-        }
-        let is_v8m = self.is_armv8m();
-        let (mask, func_val, norm_access) = encode_dwt_watchpoint(addr, access, size_bytes, is_v8m)?;
-        let base = 0xE000_1020 + slot * 16;
-        // Disable comparator first, configure address/mask, then enable function.
-        self.write_mem_u32(base + 8, 0)?;
-        self.write_mem_u32(base, addr)?;
-        if !is_v8m {
-            self.write_mem_u32(base + 4, mask)?;
-        }
-        self.write_mem_u32(base + 8, func_val)?;
-        Ok(WatchpointInfo {
-            slot,
-            address: format!("0x{addr:08X}"),
-            addr_u32: addr,
-            access: norm_access.into(),
-            size_bytes,
-        })
-    }
-
-    fn clear_dwt_watchpoint(&self, slot: u32) -> Result<(), String> {
-        let base = 0xE000_1020 + slot * 16;
-        self.write_mem_u32(base + 8, 0)
+    /// CPUID 可读且实现者为 Arm、架构为 M-profile 时才轮询内核复位标志；
+    /// 其他内核在该地址上可能是任意外设。
+    fn is_cortex_m(&self) -> bool {
+        self.read_mem_u32(0xE000_ED00).is_ok_and(is_cortex_m_cpuid)
     }
 
     fn start_swo(&self, cpu_freq_hz: u32, swo_freq_hz: u32, port_mask: u32) -> Result<(), String> {
@@ -1091,6 +1130,8 @@ impl DllApi {
         if !self.is_target_connected() && !self.try_recover_swd() {
             return Err("J-Link 未连接目标芯片，请先连接或烧录。".into());
         }
+        // 符号表较大时加载要上百毫秒，必须赶在暂停 CPU 之前完成。
+        let symbolizer = elf_path.filter(|p| p.is_file()).and_then(|p| ElfSymbolizer::load(p).ok());
         let mut was_halted = unsafe { (self.is_halted)() };
         if was_halted < 0 && self.try_recover_swd() {
             was_halted = unsafe { (self.is_halted)() };
@@ -1138,205 +1179,251 @@ impl DllApi {
             registers.insert(name.clone(), format!("0x{val:08X}"));
             by_upper.insert(name.to_ascii_uppercase(), *val);
         }
-
-        let pc = find_reg(&by_upper, &["R15 (PC)", "PC", "R15"]).unwrap_or(0);
-        let lr = find_reg(&by_upper, &["R14 (LR)", "LR", "R14"]).unwrap_or(0);
-        let msp = find_reg(&by_upper, &["MSP"]).or_else(|| find_reg(&by_upper, &["R13 (SP)", "SP"]));
-        let psp = find_reg(&by_upper, &["PSP"]);
-        let xpsr = find_reg(&by_upper, &["XPSR"]).unwrap_or(0);
-
-        let cpuid = self.read_mem_u32(0xE000_ED00).ok();
-        let icsr = self.read_mem_u32(0xE000_ED04).ok();
-        let is_v6m = cpuid
-            .map(|id| ((id >> 16) & 0xF) == 0xC)
-            .unwrap_or(false);
-        let arch_family = match cpuid {
-            Some(id) => {
-                let part = (id >> 4) & 0xFFF;
-                match part {
-                    0xC20 => "Cortex-M0 (ARMv6-M)".into(),
-                    0xC60 => "Cortex-M0+ (ARMv6-M)".into(),
-                    0xC23 => "Cortex-M3 (ARMv7-M)".into(),
-                    0xC24 => "Cortex-M4 (ARMv7E-M)".into(),
-                    0xC27 => "Cortex-M7 (ARMv7E-M)".into(),
-                    0xD20 => "Cortex-M23 (ARMv8-M)".into(),
-                    0xD21 => "Cortex-M33 (ARMv8-M)".into(),
-                    _ => format!("ARM Cortex (CPUID=0x{id:08X})"),
+        let diag = analyze_cortex_m(
+            CoreSample {
+                registers,
+                by_upper,
+                symbolizer: symbolizer.as_ref(),
+                device_hint,
+                was_halted: was_halted > 0,
+                auto_halted,
+            },
+            &mut |addr, len, width| {
+                if width == 4 && len == 4 {
+                    self.read_mem_u32(addr).map(|w| w.to_le_bytes().to_vec())
+                } else {
+                    self.read_mem_with_width(addr, len, width)
                 }
-            }
-            None => "Unknown ARM Core".into(),
-        };
-
-        let vect_active = icsr
-            .map(|v| v & 0x1FF)
-            .unwrap_or(xpsr & 0x1FF);
-        let active_exception = match vect_active {
-            0 => None,
-            2 => Some("NMI".into()),
-            3 => Some("HardFault".into()),
-            4 => Some("MemManage".into()),
-            5 => Some("BusFault".into()),
-            6 => Some("UsageFault".into()),
-            11 => Some("SVCall".into()),
-            14 => Some("PendSV".into()),
-            15 => Some("SysTick".into()),
-            n if n >= 16 => Some(format!("IRQ#{}", n - 16)),
-            n => Some(format!("Exception#{n}")),
-        };
-
-        let mut fault_registers = BTreeMap::new();
-        let mut fault_hints = Vec::new();
-        if let Some(id) = cpuid {
-            fault_registers.insert("CPUID".into(), format!("0x{id:08X}"));
-        }
-        if let Some(v) = icsr {
-            fault_registers.insert("ICSR".into(), format!("0x{v:08X}"));
-        }
-
-        if is_v6m {
-            fault_hints.push("ARMv6-M (Cortex-M0/M0+) 无 CFSR/HFSR 故障寄存器，已改用异常栈帧 (MSP/PSP) + 符号表定位。".into());
-        } else {
-            if let Ok(cfsr) = self.read_mem_u32(0xE000_ED28) {
-                fault_registers.insert("CFSR".into(), format!("0x{cfsr:08X}"));
-                decode_cfsr(cfsr, &mut fault_hints);
-            }
-            if let Ok(hfsr) = self.read_mem_u32(0xE000_ED2C) {
-                fault_registers.insert("HFSR".into(), format!("0x{hfsr:08X}"));
-                if hfsr & (1 << 30) != 0 {
-                    fault_hints.push("HFSR.FORCED: 可配置故障升级为 HardFault".into());
-                }
-                if hfsr & (1 << 1) != 0 {
-                    fault_hints.push("HFSR.VECTTBL: 取向量表时发生总线故障".into());
-                }
-            }
-            if let Ok(dfsr) = self.read_mem_u32(0xE000_ED30) {
-                fault_registers.insert("DFSR".into(), format!("0x{dfsr:08X}"));
-                if dfsr & (1 << 2) != 0 {
-                    fault_hints.push("DFSR.DWTTRAP: 由 DWT 硬件数据观察点触发暂停".into());
-                } else if dfsr & (1 << 1) != 0 {
-                    fault_hints.push("DFSR.BKPT: 由断点指令/硬件断点触发暂停".into());
-                } else if dfsr & (1 << 3) != 0 {
-                    fault_hints.push("DFSR.VCATCH: 由 Vector Catch 触发暂停".into());
-                }
-            }
-            if let Ok(mmfar) = self.read_mem_u32(0xE000_ED34) {
-                fault_registers.insert("MMFAR".into(), format!("0x{mmfar:08X}"));
-            }
-            if let Ok(bfar) = self.read_mem_u32(0xE000_ED38) {
-                fault_registers.insert("BFAR".into(), format!("0x{bfar:08X}"));
-            }
-        }
-
-        let reset_reason = device_hint
-            .map(str::to_ascii_uppercase)
-            .filter(|d| d.starts_with("STM32F4") || d.starts_with("STM32F2") || d.starts_with("STM32F7"))
-            .and_then(|_| self.read_mem_u32(0x4002_3874).ok())
-            .and_then(decode_stm32f4_rcc_csr);
-
-        let symbolizer = elf_path.filter(|p| p.is_file()).and_then(|p| ElfSymbolizer::load(p).ok());
-        let pc_location = symbolizer.as_ref().map(|s| s.resolve(pc, false));
-        let lr_location = symbolizer.as_ref().map(|s| s.resolve(lr, true));
-
-        let mut exception_frame = None;
-        let mut exception_pc_location = None;
-        let mut exception_lr_location = None;
-        let mut active_sp_for_scan = msp.or(psp).unwrap_or(0);
-
-        // If inside exception (EXC_RETURN bit2 chooses PSP vs MSP), extract the 8-word stacked frame.
-        if vect_active != 0 && (lr & 0xFFFF_FFE0) == 0xFFFF_FFE0 {
-            let use_psp = (lr & 0x04) != 0;
-            let sp_opt = if use_psp { psp } else { msp };
-            if let Some(exc_sp) = sp_opt {
-                active_sp_for_scan = exc_sp.saturating_add(32);
-                if let Ok(raw) = self.read_mem_bytes(exc_sp, 32) {
-                    if raw.len() == 32 {
-                        let word = |idx: usize| -> u32 {
-                            u32::from_le_bytes([
-                                raw[idx * 4],
-                                raw[idx * 4 + 1],
-                                raw[idx * 4 + 2],
-                                raw[idx * 4 + 3],
-                            ])
-                        };
-                        let mut frame = BTreeMap::new();
-                        frame.insert("SP_SOURCE".into(), if use_psp { "PSP" } else { "MSP" }.into());
-                        frame.insert("FRAME_ADDR".into(), format!("0x{exc_sp:08X}"));
-                        frame.insert("R0".into(), format!("0x{:08X}", word(0)));
-                        frame.insert("R1".into(), format!("0x{:08X}", word(1)));
-                        frame.insert("R2".into(), format!("0x{:08X}", word(2)));
-                        frame.insert("R3".into(), format!("0x{:08X}", word(3)));
-                        frame.insert("R12".into(), format!("0x{:08X}", word(4)));
-                        let stacked_lr = word(5);
-                        let stacked_pc = word(6);
-                        frame.insert("LR".into(), format!("0x{stacked_lr:08X}"));
-                        frame.insert("PC".into(), format!("0x{stacked_pc:08X}"));
-                        frame.insert("xPSR".into(), format!("0x{:08X}", word(7)));
-                        if let Some(sym) = symbolizer.as_ref() {
-                            exception_pc_location = Some(sym.resolve(stacked_pc, false));
-                            exception_lr_location = Some(sym.resolve(stacked_lr, true));
-                        }
-                        exception_frame = Some(frame);
-                    }
-                }
-            }
-        }
-
-        // Scan up to 128 bytes of stack for plausible Thumb code pointers (works across SRAM/CCMRAM/DTCM/QSPI).
-        let mut stack_backtrace = Vec::new();
-        if active_sp_for_scan != 0 && (active_sp_for_scan & 0x3) == 0 {
-            if let (Some(sym), Ok(stack_bytes)) =
-                (symbolizer.as_ref(), self.read_mem_bytes(active_sp_for_scan, 128))
-            {
-                for (i, chunk) in stack_bytes.chunks_exact(4).enumerate() {
-                    let val = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    // Cortex-M Thumb return addresses have LSB = 1; validate directly against ELF executable sections.
-                    if (val & 1) == 1 && val > 1 && sym.is_code_address(val) {
-                        stack_backtrace.push(StackFrameLocation {
-                            slot: format!("SP+0x{:02X}", i * 4),
-                            location: sym.resolve(val, true),
-                        });
-                        if stack_backtrace.len() >= 12 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let in_fault_exception = matches!(vect_active, 2..=6);
-        let mut kept_halted_on_fault = false;
-        if auto_halted && in_fault_exception {
-            resume_guard.should_resume = false;
-            kept_halted_on_fault = true;
-            fault_hints.push("目标正处于异常中断中，已保持暂停态 (Halted) 以便继续抓取现场或执行 Go/Reset。".into());
-        } else {
-            let should_resume = resume_guard.should_resume;
-            resume_guard.should_resume = false;
-            if should_resume {
-                unsafe {
-                    (self.go)();
-                }
-            }
-        }
-
-        Ok(TargetDiagnosis {
-            halted: was_halted > 0 || kept_halted_on_fault,
-            auto_halted_for_sample: auto_halted,
-            kept_halted_on_fault,
-            arch_family,
-            active_exception,
-            reset_reason,
-            registers,
-            fault_registers,
-            fault_hints,
-            pc_location,
-            lr_location,
-            exception_frame,
-            exception_pc_location,
-            exception_lr_location,
-            stack_backtrace,
-        })
+            },
+        );
+        resume_guard.should_resume = auto_halted && !diag.kept_halted_on_fault;
+        Ok(diag)
     }
+}
+
+/// 暂停态下采集到的核心寄存器，以及解释它们所需的上下文。
+pub struct CoreSample<'a> {
+    pub registers: BTreeMap<String, String>,
+    /// 名称统一为大写，至少应包含 PC / LR / MSP / PSP / XPSR。
+    pub by_upper: BTreeMap<String, u32>,
+    pub symbolizer: Option<&'a ElfSymbolizer>,
+    pub device_hint: Option<&'a str>,
+    pub was_halted: bool,
+    pub auto_halted: bool,
+}
+
+/// 解码 Cortex-M 异常现场，J-Link 与 probe-rs 后端共用。`read(addr, len, width)` 读取目标内存。
+pub fn analyze_cortex_m(
+    sample: CoreSample<'_>,
+    read: &mut dyn FnMut(u32, usize, u32) -> Result<Vec<u8>, String>,
+) -> TargetDiagnosis {
+    let CoreSample {
+        registers,
+        by_upper,
+        symbolizer,
+        device_hint,
+        was_halted,
+        auto_halted,
+    } = sample;
+    let pc = find_reg(&by_upper, &["R15 (PC)", "PC", "R15"]).unwrap_or(0);
+    let lr = find_reg(&by_upper, &["R14 (LR)", "LR", "R14"]).unwrap_or(0);
+    let msp = find_reg(&by_upper, &["MSP"]).or_else(|| find_reg(&by_upper, &["R13 (SP)", "SP"]));
+    let psp = find_reg(&by_upper, &["PSP"]);
+    let xpsr = find_reg(&by_upper, &["XPSR"]).unwrap_or(0);
+
+    let cpuid = read_u32(read, 0xE000_ED00).ok();
+    let icsr = read_u32(read, 0xE000_ED04).ok();
+    let is_v6m = cpuid
+        .map(|id| ((id >> 16) & 0xF) == 0xC)
+        .unwrap_or(false);
+    let arch_family = match cpuid {
+        Some(id) => {
+            let part = (id >> 4) & 0xFFF;
+            match part {
+                0xC20 => "Cortex-M0 (ARMv6-M)".into(),
+                0xC60 => "Cortex-M0+ (ARMv6-M)".into(),
+                0xC23 => "Cortex-M3 (ARMv7-M)".into(),
+                0xC24 => "Cortex-M4 (ARMv7E-M)".into(),
+                0xC27 => "Cortex-M7 (ARMv7E-M)".into(),
+                0xD20 => "Cortex-M23 (ARMv8-M)".into(),
+                0xD21 => "Cortex-M33 (ARMv8-M)".into(),
+                _ => format!("ARM Cortex (CPUID=0x{id:08X})"),
+            }
+        }
+        None => "Unknown ARM Core".into(),
+    };
+
+    let vect_active = icsr
+        .map(|v| v & 0x1FF)
+        .unwrap_or(xpsr & 0x1FF);
+    let active_exception = match vect_active {
+        0 => None,
+        2 => Some("NMI".into()),
+        3 => Some("HardFault".into()),
+        4 => Some("MemManage".into()),
+        5 => Some("BusFault".into()),
+        6 => Some("UsageFault".into()),
+        11 => Some("SVCall".into()),
+        14 => Some("PendSV".into()),
+        15 => Some("SysTick".into()),
+        n if n >= 16 => Some(format!("IRQ#{}", n - 16)),
+        n => Some(format!("Exception#{n}")),
+    };
+
+    let mut fault_registers = BTreeMap::new();
+    let mut fault_hints = Vec::new();
+    if let Some(id) = cpuid {
+        fault_registers.insert("CPUID".into(), format!("0x{id:08X}"));
+    }
+    if let Some(v) = icsr {
+        fault_registers.insert("ICSR".into(), format!("0x{v:08X}"));
+    }
+
+    if is_v6m {
+        fault_hints.push("ARMv6-M (Cortex-M0/M0+) 无 CFSR/HFSR 故障寄存器，已改用异常栈帧 (MSP/PSP) + 符号表定位。".into());
+    } else {
+        if let Ok(cfsr) = read_u32(read, 0xE000_ED28) {
+            fault_registers.insert("CFSR".into(), format!("0x{cfsr:08X}"));
+            decode_cfsr(cfsr, &mut fault_hints);
+            if cfsr != 0 && !matches!(vect_active, 2..=6) {
+                fault_hints.push("CFSR 是粘滞标志：当前不在故障异常中，上述原因可能来自更早已处理的故障".into());
+            }
+        }
+        if let Ok(hfsr) = read_u32(read, 0xE000_ED2C) {
+            fault_registers.insert("HFSR".into(), format!("0x{hfsr:08X}"));
+            if hfsr & (1 << 30) != 0 {
+                fault_hints.push("HFSR.FORCED: 可配置故障升级为 HardFault".into());
+            }
+            if hfsr & (1 << 1) != 0 {
+                fault_hints.push("HFSR.VECTTBL: 取向量表时发生总线故障".into());
+            }
+        }
+        if let Ok(dfsr) = read_u32(read, 0xE000_ED30) {
+            fault_registers.insert("DFSR".into(), format!("0x{dfsr:08X}"));
+            if dfsr & (1 << 2) != 0 {
+                fault_hints.push("DFSR.DWTTRAP: 由 DWT 硬件数据观察点触发暂停".into());
+            } else if dfsr & (1 << 1) != 0 {
+                fault_hints.push("DFSR.BKPT: 由断点指令/硬件断点触发暂停".into());
+            } else if dfsr & (1 << 3) != 0 {
+                fault_hints.push("DFSR.VCATCH: 由 Vector Catch 触发暂停".into());
+            }
+        }
+        if let Ok(mmfar) = read_u32(read, 0xE000_ED34) {
+            fault_registers.insert("MMFAR".into(), format!("0x{mmfar:08X}"));
+        }
+        if let Ok(bfar) = read_u32(read, 0xE000_ED38) {
+            fault_registers.insert("BFAR".into(), format!("0x{bfar:08X}"));
+        }
+    }
+
+    let reset_reason = device_hint
+        .map(str::to_ascii_uppercase)
+        .filter(|d| d.starts_with("STM32F4") || d.starts_with("STM32F2") || d.starts_with("STM32F7"))
+        .and_then(|_| read_u32(read, 0x4002_3874).ok())
+        .and_then(decode_stm32f4_rcc_csr);
+
+    let pc_location = symbolizer.map(|s| s.resolve(pc, false));
+    let lr_location = symbolizer.map(|s| s.resolve(lr, true));
+
+    let mut exception_frame = None;
+    let mut exception_pc_location = None;
+    let mut exception_lr_location = None;
+    let mut active_sp_for_scan = msp.or(psp).unwrap_or(0);
+
+    // If inside exception (EXC_RETURN bit2 chooses PSP vs MSP), extract the 8-word stacked frame.
+    if vect_active != 0 && (lr & 0xFFFF_FFE0) == 0xFFFF_FFE0 {
+        let use_psp = (lr & 0x04) != 0;
+        let sp_opt = if use_psp { psp } else { msp };
+        if let Some(exc_sp) = sp_opt {
+            active_sp_for_scan = exc_sp.saturating_add(32);
+            if let Ok(raw) = read(exc_sp, 32, 1) {
+                if raw.len() == 32 {
+                    let word = |idx: usize| -> u32 {
+                        u32::from_le_bytes([
+                            raw[idx * 4],
+                            raw[idx * 4 + 1],
+                            raw[idx * 4 + 2],
+                            raw[idx * 4 + 3],
+                        ])
+                    };
+                    let mut frame = BTreeMap::new();
+                    frame.insert("SP_SOURCE".into(), if use_psp { "PSP" } else { "MSP" }.into());
+                    frame.insert("FRAME_ADDR".into(), format!("0x{exc_sp:08X}"));
+                    frame.insert("R0".into(), format!("0x{:08X}", word(0)));
+                    frame.insert("R1".into(), format!("0x{:08X}", word(1)));
+                    frame.insert("R2".into(), format!("0x{:08X}", word(2)));
+                    frame.insert("R3".into(), format!("0x{:08X}", word(3)));
+                    frame.insert("R12".into(), format!("0x{:08X}", word(4)));
+                    let stacked_lr = word(5);
+                    let stacked_pc = word(6);
+                    frame.insert("LR".into(), format!("0x{stacked_lr:08X}"));
+                    frame.insert("PC".into(), format!("0x{stacked_pc:08X}"));
+                    frame.insert("xPSR".into(), format!("0x{:08X}", word(7)));
+                    if let Some(sym) = symbolizer {
+                        exception_pc_location = Some(sym.resolve(stacked_pc, false));
+                        exception_lr_location = Some(sym.resolve(stacked_lr, true));
+                    }
+                    exception_frame = Some(frame);
+                }
+            }
+        }
+    }
+
+    // Scan up to 128 bytes of stack for plausible Thumb code pointers (works across SRAM/CCMRAM/DTCM/QSPI).
+    let mut stack_backtrace = Vec::new();
+    if active_sp_for_scan != 0 && (active_sp_for_scan & 0x3) == 0 {
+        if let (Some(sym), Ok(stack_bytes)) =
+            (symbolizer, read(active_sp_for_scan, 128, 1))
+        {
+            for (i, chunk) in stack_bytes.chunks_exact(4).enumerate() {
+                let val = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                // Cortex-M Thumb return addresses have LSB = 1; validate directly against ELF executable sections.
+                if (val & 1) == 1 && val > 1 && sym.is_code_address(val) {
+                    stack_backtrace.push(StackFrameLocation {
+                        slot: format!("SP+0x{:02X}", i * 4),
+                        location: sym.resolve(val, true),
+                    });
+                    if stack_backtrace.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let in_fault_exception = matches!(vect_active, 2..=6);
+    let kept_halted_on_fault = auto_halted && in_fault_exception;
+    if kept_halted_on_fault {
+        fault_hints.push("目标正处于异常中断中，已保持暂停态 (Halted) 以便继续抓取现场或执行 Go/Reset。".into());
+    }
+
+    TargetDiagnosis {
+        halted: was_halted || kept_halted_on_fault,
+        auto_halted_for_sample: auto_halted,
+        kept_halted_on_fault,
+        arch_family,
+        active_exception,
+        reset_reason,
+        registers,
+        fault_registers,
+        fault_hints,
+        pc_location,
+        lr_location,
+        exception_frame,
+        exception_pc_location,
+        exception_lr_location,
+        stack_backtrace,
+    }
+}
+
+fn read_u32(
+    read: &mut dyn FnMut(u32, usize, u32) -> Result<Vec<u8>, String>,
+    addr: u32,
+) -> Result<u32, String> {
+    let bytes = read(addr, 4, 4)?;
+    <[u8; 4]>::try_from(bytes.as_slice())
+        .map(u32::from_le_bytes)
+        .map_err(|_| format!("读取字 0x{addr:08X} 长度不足"))
 }
 
 fn decode_stm32f4_rcc_csr(csr: u32) -> Option<String> {
@@ -1349,6 +1436,81 @@ fn decode_stm32f4_rcc_csr(csr: u32) -> Option<String> {
     if csr & (1 << 26) != 0 { flags.push("PIN (NRST 引脚复位)"); }
     if csr & (1 << 25) != 0 { flags.push("BOR (欠压复位)"); }
     if flags.is_empty() { None } else { Some(flags.join(" + ")) }
+}
+
+pub fn is_cortex_m_cpuid(cpuid: u32) -> bool {
+    (cpuid >> 24) == 0x41 && matches!((cpuid >> 4) & 0xFFF, 0xC20..=0xC6F | 0xD20..=0xD2F)
+}
+
+/// DHCSR.S_RESET_ST：自上次读取以来内核发生过复位（读后自动清零）。
+pub const DHCSR: u32 = 0xE000_EDF0;
+pub const DHCSR_S_RESET_ST: u32 = 1 << 25;
+/// 上位机自己触发的复位在这段时间内会留下同样的标志，需要忽略。
+pub const HOST_RESET_GRACE: Duration = Duration::from_millis(1500);
+
+type ReadWord<'a> = &'a mut dyn FnMut(u32) -> Result<u32, String>;
+type WriteWord<'a> = &'a mut dyn FnMut(u32, u32) -> Result<(), String>;
+
+/// 在空闲的 DWT 比较器上设置观察点，J-Link 与 probe-rs 后端共用。
+pub fn dwt_set_watchpoint(
+    read: ReadWord<'_>,
+    write: WriteWord<'_>,
+    used_slots: &[u32],
+    addr: u32,
+    access: &str,
+    size_bytes: u32,
+) -> Result<WatchpointInfo, String> {
+    let cpuid = read(0xE000_ED00)?;
+    if !is_cortex_m_cpuid(cpuid) {
+        return Err("硬件观察点仅支持 Cortex-M 内核".into());
+    }
+    let is_v8m = matches!((cpuid >> 4) & 0xFFF, 0xD20..=0xD2F);
+    let (mask, func_val, norm_access) = encode_dwt_watchpoint(addr, access, size_bytes, is_v8m)?;
+    // 置位 CoreDebug.DEMCR.TRCENA (bit 24)，DWT 才会响应。
+    let demcr = read(0xE000_EDFC)?;
+    write(0xE000_EDFC, demcr | (1 << 24))?;
+    let num_comp = (read(0xE000_1000)? >> 28) & 0xF;
+    if num_comp == 0 {
+        return Err("当前目标核 DWT 模块未实现硬件观察点比较器 (NUMCOMP=0)".into());
+    }
+    let slot = (0..num_comp)
+        .find(|s| !used_slots.contains(s))
+        .ok_or_else(|| format!("无空闲 DWT 观察点槽位 (上限 {num_comp})"))?;
+    let base = 0xE000_1020 + slot * 16;
+    // 先关闭比较器，写好地址/掩码后再使能。
+    write(base + 8, 0)?;
+    write(base, addr)?;
+    if !is_v8m {
+        write(base + 4, mask)?;
+    }
+    write(base + 8, func_val)?;
+    Ok(WatchpointInfo {
+        slot,
+        address: format!("0x{addr:08X}"),
+        addr_u32: addr,
+        access: norm_access.into(),
+        size_bytes,
+    })
+}
+
+/// Prevent STM32F2/F4/F7 IWDG/WWDG hardware timers from resetting the MCU while halted in a debugger.
+pub fn freeze_stm32_watchdogs(device_hint: Option<&str>, read: ReadWord<'_>, write: WriteWord<'_>) {
+    if !device_hint.is_some_and(DllApi::is_stm32f2_f4_f7) {
+        return;
+    }
+    const DBGMCU_APB1_FZ: u32 = 0xE004_2008;
+    const DBG_WWDG_STOP: u32 = 1 << 11;
+    const DBG_IWDG_STOP: u32 = 1 << 12;
+    let mask = DBG_WWDG_STOP | DBG_IWDG_STOP;
+    if let Ok(cur) = read(DBGMCU_APB1_FZ) {
+        if (cur & mask) != mask {
+            let _ = write(DBGMCU_APB1_FZ, cur | mask);
+        }
+    }
+}
+
+pub fn dwt_clear_watchpoint(write: WriteWord<'_>, slot: u32) -> Result<(), String> {
+    write(0xE000_1020 + slot * 16 + 8, 0)
 }
 
 pub fn encode_dwt_watchpoint(
@@ -1374,10 +1536,11 @@ pub fn encode_dwt_watchpoint(
         other => return Err(format!("不支持的观察点大小 {other}（仅支持 1/2/4 字节）")),
     };
     let acc_clean = access.trim().to_ascii_lowercase();
+    // ARMv8-M DWT_FUNCTION.MATCH: 0b0100 任意访问 / 0b0101 写 / 0b0110 读，ACTION=0b01 触发暂停。
     let (norm, func_code) = match acc_clean.as_str() {
-        "r" | "read" => ("read", if is_v8m { 0x14 } else { 5 }),
+        "r" | "read" => ("read", if is_v8m { 0x16 } else { 5 }),
         "w" | "write" => ("write", if is_v8m { 0x15 } else { 6 }),
-        "rw" | "readwrite" | "all" | "" => ("rw", if is_v8m { 0x16 } else { 7 }),
+        "rw" | "readwrite" | "all" | "" => ("rw", if is_v8m { 0x14 } else { 7 }),
         other => return Err(format!("不支持的观察点访问模式 `{other}`（仅支持 read/write/rw）")),
     };
     let func_reg = func_code | (size_bits << 10);
@@ -1933,6 +2096,38 @@ impl Drop for JLinkManager {
     }
 }
 
+struct ProtectionTarget<'a> {
+    api: &'a DllApi,
+    connect: JLinkConnectParams,
+}
+
+impl protection::Target for ProtectionTarget<'_> {
+    fn read32(&mut self, addr: u32) -> Result<u32, String> {
+        self.api.read_mem_u32(addr)
+    }
+    fn write32(&mut self, addr: u32, value: u32) -> Result<(), String> {
+        self.api.write_mem_u32(addr, value)
+    }
+    fn write16(&mut self, addr: u32, value: u16) -> Result<(), String> {
+        self.api.write_mem_with_width(addr, &value.to_le_bytes(), 2).map(|_| ())
+    }
+    fn read_flash(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+        self.api.read_mem_with_width(addr, len, 0)
+    }
+    fn reset_halt(&mut self) -> Result<(), String> {
+        unsafe {
+            (self.api.set_reset_delay)(10);
+            if (self.api.reset)() >= 0 || (self.api.halt)() == 0 {
+                return Ok(());
+            }
+        }
+        Err("复位并暂停芯片失败".into())
+    }
+    fn reopen(&mut self) -> Result<(), String> {
+        self.api.open_and_connect(&self.connect).map(|_| ())
+    }
+}
+
 fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mutex<JLinkStatus>>) {
     struct PendingHaltWait {
         deadline: Instant,
@@ -1951,7 +2146,10 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
         down_channels: Vec<RttChannelInfo>,
         breakpoints: Vec<BreakpointInfo>,
         watchpoints: Vec<WatchpointInfo>,
-        last_flash_sha256: Option<(Option<u32>, String, String)>,
+        last_flash: Option<FlashIdentity>,
+        cortex_m: Option<bool>,
+        last_core_poll: Instant,
+        last_host_reset: Instant,
         pending_halt_waits: Vec<PendingHaltWait>,
         last_reconnect: Instant,
         consecutive_errors: u32,
@@ -1970,7 +2168,10 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
         down_channels: Vec::new(),
         breakpoints: Vec::new(),
         watchpoints: Vec::new(),
-        last_flash_sha256: None,
+        last_flash: None,
+        cortex_m: None,
+        last_core_poll: Instant::now(),
+        last_host_reset: Instant::now(),
         pending_halt_waits: Vec::new(),
         last_reconnect: Instant::now() - Duration::from_secs(10),
         consecutive_errors: 0,
@@ -2022,6 +2223,8 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
         st.down_channels.clear();
         st.breakpoints.clear();
         st.watchpoints.clear();
+        st.last_flash = None;
+        st.cortex_m = None;
         for w in st.pending_halt_waits.drain(..) {
             let _ = w.reply.send(Err("J-Link 已断开连接".into()));
         }
@@ -2040,6 +2243,12 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
         let sn = api.open_and_connect(params)?;
         st.serial = Some(sn);
         st.active_params = Some(params.clone());
+        // 重新打开探针后，旧会话的断点/观察点和烧录记录都不再可信。
+        st.breakpoints.clear();
+        st.watchpoints.clear();
+        st.last_flash = None;
+        st.cortex_m = None;
+        st.last_host_reset = Instant::now();
         st.consecutive_errors = 0;
         st.rtt_scan_attempts = 0;
 
@@ -2145,15 +2354,20 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                         Ok(()) => {
                             st.consecutive_errors = 0;
                             st.rtt_scan_attempts = 0;
+                            st.last_host_reset = Instant::now();
+                            // 此刻 CPU 停在复位向量：先切分 Epoch 再放行，启动日志才会全部落入新一轮。
+                            let _ = events.send(JLinkEvent::Epoch {
+                                text: format!(
+                                    "=== TARGET RESET ({reset_mode}) & {} ===",
+                                    if halt { "HALT" } else { "RUN" }
+                                ),
+                            });
                             if !halt {
                                 let reset_rtt = st.active_params.as_ref().and_then(|p| p.rtt_address);
                                 api.clear_rtt_magic_if_present(reset_rtt);
                                 unsafe {
                                     (api.go)();
                                 }
-                                let _ = events.send(JLinkEvent::Epoch {
-                                    text: format!("=== TARGET RESET ({reset_mode}) & RUN ==="),
-                                });
                                 if let Some(params) = st.active_params.as_ref() {
                                     api.wait_rtt_magic_ready(
                                         params.rtt_address,
@@ -2178,10 +2392,6 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                                         }
                                     }
                                 }
-                            } else {
-                                let _ = events.send(JLinkEvent::Sys {
-                                    text: format!("目标已复位并暂停 ({reset_mode}, Halted)"),
-                                });
                             }
                             sync_status(&st);
                             Ok(())
@@ -2303,25 +2513,16 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                 let res = match st.api.as_ref().filter(|a| a.is_target_connected()) {
                     Some(api) => {
                         api.freeze_stm32_watchdogs(device_hint.as_deref());
-                        match api.max_dwt_comparators() {
-                            Ok(num_comp) => {
-                                let next_slot = (0..num_comp)
-                                    .find(|s| !st.watchpoints.iter().any(|w| w.slot == *s));
-                                match next_slot {
-                                    Some(slot) => {
-                                        match api.set_dwt_watchpoint(slot, addr, &access, size_bytes) {
-                                            Ok(wp) => {
-                                                st.watchpoints.push(wp.clone());
-                                                Ok(wp)
-                                            }
-                                            Err(e) => Err(e),
-                                        }
-                                    }
-                                    None => Err(format!("无空闲 DWT 观察点槽位 (上限 {num_comp})")),
-                                }
-                            }
-                            Err(e) => Err(e),
-                        }
+                        let used: Vec<u32> = st.watchpoints.iter().map(|w| w.slot).collect();
+                        dwt_set_watchpoint(
+                            &mut |a| api.read_mem_u32(a),
+                            &mut |a, v| api.write_mem_u32(a, v),
+                            &used,
+                            addr,
+                            &access,
+                            size_bytes,
+                        )
+                        .inspect(|wp| st.watchpoints.push(wp.clone()))
                     }
                     None => Err("J-Link 未连接目标".into()),
                 };
@@ -2330,7 +2531,7 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
             Ok(Command::ClearWatchpoint { slot, reply }) => {
                 let res = match st.api.as_ref().filter(|a| a.is_target_connected()) {
                     Some(api) => match slot {
-                        Some(s) => api.clear_dwt_watchpoint(s).map(|()| {
+                        Some(s) => dwt_clear_watchpoint(&mut |a, v| api.write_mem_u32(a, v), s).map(|()| {
                             let before = st.watchpoints.len();
                             st.watchpoints.retain(|w| w.slot != s);
                             before.saturating_sub(st.watchpoints.len())
@@ -2338,7 +2539,7 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                         None => {
                             let mut cleared = 0usize;
                             for wp in st.watchpoints.drain(..) {
-                                if api.clear_dwt_watchpoint(wp.slot).is_ok() {
+                                if dwt_clear_watchpoint(&mut |a, v| api.write_mem_u32(a, v), wp.slot).is_ok() {
                                     cleared += 1;
                                 }
                             }
@@ -2427,7 +2628,10 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
             }
             Ok(Command::SetPower { on, reply }) => {
                 let res = match st.api.as_ref() {
-                    Some(api) => api.set_target_power(on),
+                    Some(api) => {
+                        st.last_host_reset = Instant::now();
+                        api.set_target_power(on)
+                    }
                     None => Err("J-Link 尚未初始化，请先连接探针".into()),
                 };
                 let _ = reply.send(res);
@@ -2479,22 +2683,65 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                         st.api = Some(DllApi::load(params.connect.jlink_dir.as_deref())?);
                     }
                     let api = st.api.as_ref().unwrap();
-                    if !api.is_target_connected()
-                        || st
-                            .active_params
-                            .as_ref()
-                            .is_none_or(|p| p.device != params.connect.device)
-                    {
+                    let reconnect_reason = if !api.is_target_connected() {
+                        Some(String::new())
+                    } else {
+                        match st.active_params.as_ref() {
+                            None => Some(String::new()),
+                            Some(p) => connection_mismatch(
+                                &JLinkConnectParams {
+                                    serial_number: st.serial,
+                                    ..p.clone()
+                                },
+                                &params.connect,
+                            ),
+                        }
+                    };
+                    if let Some(reason) = reconnect_reason {
+                        if !reason.is_empty() {
+                            let _ = events.send(JLinkEvent::Sys {
+                                text: format!("烧录目标与当前连接不同，正在切换：{reason}"),
+                            });
+                        }
+                        progress::update("连接探针", None);
                         let sn = api.open_and_connect(&params.connect)?;
                         st.serial = Some(sn);
                         st.active_params = Some(params.connect.clone());
+                        st.breakpoints.clear();
+                        st.watchpoints.clear();
+                        st.last_flash = None;
+                        st.cortex_m = None;
                     }
+                    let segments = firmware::load_segments(&params.firmware_path, params.base_addr)?;
 
                     // Stop RTT before erasing/flashing, resolve _SEGGER_RTT address from ELF/MAP.
                     unsafe {
                         let _ = (api.rtt_control)(RTT_CMD_STOP, std::ptr::null_mut());
                     }
                     st.rtt_active = false;
+
+                    let mut target = ProtectionTarget {
+                        api,
+                        connect: JLinkConnectParams {
+                            serial_number: st.serial,
+                            ..params.connect.clone()
+                        },
+                    };
+                    let prepared = protection::prepare(
+                        &params.connect.device,
+                        params.unlock_protection,
+                        params.lock_after,
+                        &mut target,
+                        &mut |text| {
+                            let _ = events.send(JLinkEvent::Sys { text });
+                        },
+                    )?;
+                    if prepared.unlocked {
+                        st.breakpoints.clear();
+                        st.watchpoints.clear();
+                        st.last_flash = None;
+                        st.last_host_reset = Instant::now();
+                    }
 
                     let resolved_rtt = params.explicit_rtt_addr.or_else(|| {
                         resolve_rtt_address(params.elf_path.as_deref(), params.map_path.as_deref())
@@ -2504,40 +2751,65 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                     }
 
                     let sha = compute_file_sha256(&params.firmware_path).ok();
-                    let flash_key = sha
-                        .as_ref()
-                        .map(|h| (st.serial, params.connect.device.to_ascii_uppercase(), h.clone()));
-                    let identical_hit = !params.force
-                        && flash_key.is_some()
-                        && st.last_flash_sha256 == flash_key;
-
-                    let (bytes_written, skipped_identical) = if identical_hit {
-                        let _ = events.send(JLinkEvent::Epoch {
-                            text: format!(
-                                "=== FLASH SKIPPED (IDENTICAL SHA-256) · RESET {} ===",
-                                params.connect.device
-                            ),
-                        });
-                        (0, true)
+                    let identity = FlashIdentity::new(&params, sha.as_ref());
+                    progress::update("校验芯片内容", None);
+                    // 回读必须取自芯片本身，不能命中 DLL 的 Flash 缓存。
+                    let _ = api.exec_cmd("SetAllowFlashCache = 0");
+                    let skipped_identical = can_skip_flash(
+                        params.force,
+                        st.last_flash.as_ref(),
+                        identity.as_ref(),
+                        &segments,
+                        |addr, len| api.read_mem_with_width(addr, len, 0),
+                    );
+                    let bytes_written = if skipped_identical {
+                        0
                     } else {
-                        let written = api.flash_file(&params.firmware_path, params.base_addr)?;
-                        st.last_flash_sha256 = flash_key;
-                        let _ = events.send(JLinkEvent::Epoch {
-                            text: format!(
-                                "=== FLASHED {} ({}) ===",
-                                params
-                                    .firmware_path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("firmware"),
-                                params.connect.device
-                            ),
-                        });
-                        (written, false)
+                        // 先作废记录：擦写中途失败时，芯片内容已不是上次那份固件。
+                        st.last_flash = None;
+                        progress::update("擦写 Flash", None);
+                        if let Some(set_cb) = api.set_flash_progress {
+                            unsafe { set_cb(Some(on_flash_progress)) };
+                        }
+                        let flashed = api.flash_file(&params.firmware_path, params.base_addr);
+                        if let Some(set_cb) = api.set_flash_progress {
+                            unsafe { set_cb(None) };
+                        }
+                        flashed?;
+                        st.last_flash = identity;
+                        firmware::total_bytes(&segments) as i32
                     };
+                    if params.lock_after {
+                        let locked = protection::lock_after_flash(&prepared, &segments, &mut target);
+                        let _ = api.exec_cmd("SetAllowFlashCache = 1");
+                        st.last_host_reset = Instant::now();
+                        let report = locked?;
+                        // 调试器保持连接时受保护的芯片无法运行，必须释放。
+                        disconnect_inner(&mut st);
+                        st.last_error = None;
+                        sync_status(&st);
+                        let _ = events.send(JLinkEvent::Epoch {
+                            text: format!("=== FLASHED & READ-PROTECTED ({}) ===", params.connect.device),
+                        });
+                        return Ok(FlashResult {
+                            firmware_path: params.firmware_path.display().to_string(),
+                            elf_path: params.elf_path.map(|p| p.display().to_string()),
+                            rtt_address: resolved_rtt.map(|a| format!("0x{a:08X}")),
+                            bytes_written,
+                            skipped_identical,
+                            sha256: sha,
+                            rtt_attached: false,
+                            up_channels: Vec::new(),
+                            down_channels: Vec::new(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            protection: Some(report),
+                        });
+                    }
+                    let _ = api.exec_cmd("SetAllowFlashCache = 1");
 
                     // Reset (halted at vector), clear stale pre-reset RTT magic so Bootloader->APP
                     // re-initializes it cleanly before attach, reset-go, then attach RTT.
+                    progress::update("复位运行", None);
                     unsafe {
                         (api.set_reset_delay)(10);
                         let rc = (api.reset)();
@@ -2545,6 +2817,25 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                             return Err(format!("烧录后复位失败 (code {rc})"));
                         }
                     }
+                    st.last_host_reset = Instant::now();
+                    let _ = events.send(JLinkEvent::Epoch {
+                        text: if skipped_identical {
+                            format!(
+                                "=== FLASH SKIPPED (IDENTICAL, VERIFIED BY READBACK) · RESET {} ===",
+                                params.connect.device
+                            )
+                        } else {
+                            format!(
+                                "=== FLASHED {} ({}) ===",
+                                params
+                                    .firmware_path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("firmware"),
+                                params.connect.device
+                            )
+                        },
+                    });
                     api.clear_rtt_magic_if_present(resolved_rtt);
                     unsafe {
                         (api.go)();
@@ -2589,6 +2880,7 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                         up_channels: st.up_channels.clone(),
                         down_channels: st.down_channels.clone(),
                         duration_ms: started.elapsed().as_millis() as u64,
+                        protection: protection::unlocked_report(&prepared),
                     })
                 })();
                 if let Err(ref e) = res {
@@ -2601,6 +2893,21 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 disconnect_inner(&mut st);
                 break;
+            }
+        }
+
+        // 芯片自行复位（看门狗、软件复位、掉电）不会经过上位机，只能靠内核标志发现。
+        if st.last_core_poll.elapsed() >= Duration::from_millis(500) {
+            st.last_core_poll = Instant::now();
+            if let Some(api) = st.api.as_ref().filter(|a| a.is_target_connected()) {
+                if *st.cortex_m.get_or_insert_with(|| api.is_cortex_m()) {
+                    let flagged = api
+                        .read_mem_u32(DHCSR)
+                        .is_ok_and(|v| v & DHCSR_S_RESET_ST != 0);
+                    if flagged && st.last_host_reset.elapsed() > HOST_RESET_GRACE {
+                        let _ = events.send(JLinkEvent::CoreReset);
+                    }
+                }
             }
         }
 
@@ -2783,7 +3090,11 @@ mod tests {
         );
         assert_eq!(
             encode_dwt_watchpoint(0x2000_0102, "rw", 2, true).unwrap(),
-            (1, 0x0416, "rw")
+            (1, 0x0414, "rw")
+        );
+        assert_eq!(
+            encode_dwt_watchpoint(0x2000_0100, "read", 4, true).unwrap(),
+            (2, 0x0816, "read")
         );
         assert!(encode_dwt_watchpoint(0x2000_0102, "write", 4, true).is_err());
         assert!(encode_dwt_watchpoint(0x2000_0100, "exec", 4, false).is_err());
@@ -2796,5 +3107,123 @@ mod tests {
         assert!(DllApi::is_stm32f2_f4_f7("STM32F746NG"));
         assert!(!DllApi::is_stm32f2_f4_f7("STM32F103C8"));
         assert!(!DllApi::is_stm32f2_f4_f7("STM32H743VI"));
+    }
+
+    fn connect_params(serial: Option<u32>, device: &str) -> JLinkConnectParams {
+        JLinkConnectParams {
+            jlink_dir: None,
+            serial_number: serial,
+            device: device.into(),
+            interface: "SWD".into(),
+            speed_khz: 4000,
+            rtt_address: None,
+        }
+    }
+
+    #[test]
+    fn flash_request_for_another_probe_or_chip_forces_reconnect() {
+        let active = connect_params(Some(111), "STM32F407ZG");
+        assert!(connection_mismatch(&active, &connect_params(Some(111), "stm32f407zg")).is_none());
+        assert!(connection_mismatch(&active, &connect_params(None, "STM32F407ZG")).is_none());
+        let other_board = connection_mismatch(&active, &connect_params(Some(222), "STM32F407ZG"));
+        assert!(other_board.unwrap().contains("222"));
+        assert!(connection_mismatch(&active, &connect_params(Some(111), "STM32F103C8")).is_some());
+        let jtag = JLinkConnectParams {
+            interface: "JTAG".into(),
+            ..connect_params(Some(111), "STM32F407ZG")
+        };
+        assert!(connection_mismatch(&active, &jtag).is_some());
+    }
+
+    #[test]
+    fn identical_flash_is_skipped_only_after_readback_matches() {
+        let segs = [firmware::Segment {
+            addr: 0x0800_0000,
+            data: vec![0xA5; 64],
+        }];
+        let params = |file: &str, base: u32| FlashParams {
+            firmware_path: file.into(),
+            base_addr: base,
+            elf_path: None,
+            map_path: None,
+            explicit_rtt_addr: None,
+            force: false,
+            unlock_protection: false,
+            lock_after: false,
+            connect: connect_params(None, "STM32F407ZG"),
+        };
+        let sha = "abc".to_owned();
+        let id = FlashIdentity::new(&params("a.bin", 0x0800_0000), Some(&sha));
+        let same = |_: u32, n: usize| Ok(vec![0xA5; n]);
+        assert!(can_skip_flash(false, id.as_ref(), id.as_ref(), &segs, same));
+        // 换过板子或被其他工具烧过：记录相同但芯片内容不同。
+        assert!(!can_skip_flash(false, id.as_ref(), id.as_ref(), &segs, |_, n| Ok(vec![0xFF; n])));
+        // 上次烧录失败后记录已清空。
+        assert!(!can_skip_flash(false, None, id.as_ref(), &segs, same));
+        assert!(!can_skip_flash(true, id.as_ref(), id.as_ref(), &segs, same));
+        // 同一 .bin 换了基址不是同一份烧录内容；.hex 自带地址，不受基址影响。
+        assert_ne!(id, FlashIdentity::new(&params("a.bin", 0x0801_0000), Some(&sha)));
+        assert_eq!(
+            FlashIdentity::new(&params("a.hex", 0), Some(&sha)),
+            FlashIdentity::new(&params("a.hex", 4), Some(&sha))
+        );
+    }
+
+    #[test]
+    fn sets_watchpoint_on_free_comparator_of_simulated_v8m_core() {
+        let mem = std::cell::RefCell::new(BTreeMap::from([
+            (0xE000_ED00u32, 0x410F_D213u32), // Cortex-M33
+            (0xE000_1000, 4 << 28),
+        ]));
+        let mut rd = |a: u32| Ok(*mem.borrow().get(&a).unwrap_or(&0));
+        let mut wr = |a: u32, v: u32| {
+            mem.borrow_mut().insert(a, v);
+            Ok(())
+        };
+        let wp = dwt_set_watchpoint(&mut rd, &mut wr, &[0], 0x2000_0010, "read", 4).unwrap();
+        assert_eq!(wp.slot, 1);
+        assert_eq!(mem.borrow()[&0xE000_1030], 0x2000_0010);
+        assert_eq!(mem.borrow()[&0xE000_1038], 0x0816);
+        assert_ne!(mem.borrow()[&0xE000_EDFC] & (1 << 24), 0);
+        assert!(!is_cortex_m_cpuid(0) && !is_cortex_m_cpuid(0xFFFF_FFFF));
+    }
+
+    #[test]
+    fn analyzes_simulated_hardfault_frame() {
+        let frame_sp = 0x2000_1000u32;
+        let mut frame = [0u32; 8];
+        frame[5] = 0x0800_0101; // LR
+        frame[6] = 0x0800_0042; // PC
+        let by_upper = BTreeMap::from([
+            ("PC".to_owned(), 0x0800_0200u32),
+            ("LR".to_owned(), 0xFFFF_FFF9),
+            ("MSP".to_owned(), frame_sp),
+            ("PSP".to_owned(), 0),
+            ("XPSR".to_owned(), 3),
+        ]);
+        let sample = |auto_halted| CoreSample {
+            registers: BTreeMap::new(),
+            by_upper: by_upper.clone(),
+            symbolizer: None,
+            device_hint: None,
+            was_halted: false,
+            auto_halted,
+        };
+        let mut read = |addr: u32, len: usize, _w: u32| -> Result<Vec<u8>, String> {
+            match addr {
+                0xE000_ED00 => Ok(0x410F_C241u32.to_le_bytes().to_vec()),
+                0xE000_ED04 => Ok(3u32.to_le_bytes().to_vec()),
+                0xE000_ED28 => Ok((1u32 << 25).to_le_bytes().to_vec()),
+                0xE000_ED2C => Ok((1u32 << 30).to_le_bytes().to_vec()),
+                a if a == frame_sp => Ok(frame.iter().flat_map(|w| w.to_le_bytes()).collect()),
+                _ => Ok(vec![0; len]),
+            }
+        };
+        let d = analyze_cortex_m(sample(true), &mut read);
+        assert_eq!(d.active_exception.as_deref(), Some("HardFault"));
+        assert!(d.kept_halted_on_fault && d.halted);
+        assert!(d.fault_hints.iter().any(|h| h.contains("DIVBYZERO")));
+        assert_eq!(d.exception_frame.unwrap()["PC"], "0x08000042");
+        assert!(!analyze_cortex_m(sample(false), &mut read).kept_halted_on_fault);
     }
 }

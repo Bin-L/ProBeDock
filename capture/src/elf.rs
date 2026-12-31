@@ -1,5 +1,5 @@
 use addr2line::Loader;
-use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
+use object::{elf, Object, ObjectSection, ObjectSymbol, SectionFlags, SectionKind, SymbolKind};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -88,10 +88,21 @@ pub fn inspect_elf(path: &Path) -> Result<ElfSummary, String> {
         }
         let kind = match sec.kind() {
             SectionKind::Text => "text",
-            SectionKind::Data | SectionKind::ReadOnlyData | SectionKind::ReadOnlyString => "data",
             SectionKind::UninitializedData => "bss",
             SectionKind::Debug | SectionKind::DebugString => "debug",
-            _ => "other",
+            SectionKind::Data => "data",
+            SectionKind::ReadOnlyData | SectionKind::ReadOnlyString => "rodata",
+            // .ARM.exidx / .init_array 等特殊段：按「占用内存 + 是否可写」归类。
+            _ => match sec.flags() {
+                SectionFlags::Elf { sh_flags } if sh_flags & u64::from(elf::SHF_ALLOC) != 0 => {
+                    if sh_flags & u64::from(elf::SHF_WRITE) != 0 {
+                        "data"
+                    } else {
+                        "rodata"
+                    }
+                }
+                _ => "other",
+            },
         };
         if kind != "debug" && sec.address() != 0 {
             sections.push(ElfSectionInfo {
@@ -364,21 +375,14 @@ impl ElfSymbolizer {
     }
 }
 
-pub fn list_symbols(
+fn visit_symbols(
     elf_path: &Path,
-    filter: Option<&str>,
-    kind_filter: Option<&str>,
-    limit: usize,
-) -> Result<Vec<ElfSymbolInfo>, String> {
+    mut visit: impl FnMut(ElfSymbolInfo) -> bool,
+) -> Result<(), String> {
     let bytes =
         fs::read(elf_path).map_err(|e| format!("读取 ELF/AXF 失败 ({}): {e}", elf_path.display()))?;
     let obj = object::File::parse(&*bytes)
         .map_err(|e| format!("解析 ELF/AXF 失败 ({}): {e}", elf_path.display()))?;
-    let needle = filter.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-    let kind_req = kind_filter.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-    let max_items = limit.clamp(1, 500);
-
-    let mut out = Vec::new();
     for sym in obj.symbols() {
         let Ok(name) = sym.name() else {
             continue;
@@ -391,49 +395,92 @@ pub fn list_symbols(
             SymbolKind::Data => "data",
             _ => continue,
         };
-        if !kind_req.is_empty() && kind_req != "all" && kind != kind_req {
+        let Ok(addr_u32) = u32::try_from(sym.address()) else {
             continue;
-        }
-        let demangled = addr2line::demangle_auto(name.into(), None).into_owned();
-        if !needle.is_empty()
-            && !name.to_ascii_lowercase().contains(&needle)
-            && !demangled.to_ascii_lowercase().contains(&needle)
-        {
-            continue;
-        }
-        if let Ok(addr_u32) = u32::try_from(sym.address()) {
-            out.push(ElfSymbolInfo {
-                name: name.to_owned(),
-                demangled,
-                address: format!("0x{addr_u32:08X}"),
-                addr_u32,
-                size: sym.size(),
-                kind: kind.into(),
-            });
-            if out.len() >= max_items {
-                break;
-            }
+        };
+        let info = ElfSymbolInfo {
+            name: name.to_owned(),
+            demangled: addr2line::demangle_auto(name.into(), None).into_owned(),
+            address: format!("0x{addr_u32:08X}"),
+            addr_u32,
+            size: sym.size(),
+            kind: kind.into(),
+        };
+        if !visit(info) {
+            break;
         }
     }
+    Ok(())
+}
+
+pub fn list_symbols(
+    elf_path: &Path,
+    filter: Option<&str>,
+    kind_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ElfSymbolInfo>, String> {
+    let needle = filter.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let kind_req = kind_filter.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let max_items = limit.clamp(1, 500);
+
+    let mut out = Vec::new();
+    visit_symbols(elf_path, |sym| {
+        let kind_ok = kind_req.is_empty() || kind_req == "all" || sym.kind == kind_req;
+        let name_ok = needle.is_empty()
+            || sym.name.to_ascii_lowercase().contains(&needle)
+            || sym.demangled.to_ascii_lowercase().contains(&needle);
+        if kind_ok && name_ok {
+            out.push(sym);
+        }
+        out.len() < max_items
+    })?;
     Ok(out)
 }
 
+/// 只接受精确符号名。读写变量、打断点都依赖它，模糊命中会静默操作到别的变量，
+/// 所以找不到或有重名时返回候选列表，由调用方改用准确名称或地址。
 pub fn find_symbol(elf_path: &Path, symbol_name: &str) -> Result<ElfSymbolInfo, String> {
     let target = symbol_name.trim();
     if target.is_empty() {
         return Err("符号名不能为空".into());
     }
-    let all = list_symbols(elf_path, Some(target), None, 200)?;
-    if let Some(exact) = all
-        .iter()
-        .find(|s| s.name == target || s.demangled == target)
-        .cloned()
-    {
-        return Ok(exact);
+    let needle = target.to_ascii_lowercase();
+    let mut exact: Vec<ElfSymbolInfo> = Vec::new();
+    let mut similar: Vec<String> = Vec::new();
+    visit_symbols(elf_path, |sym| {
+        if sym.name == target || sym.demangled == target {
+            if !exact.iter().any(|e| e.addr_u32 == sym.addr_u32) {
+                exact.push(sym);
+            }
+        } else if similar.len() < 8
+            && (sym.name.to_ascii_lowercase().contains(&needle)
+                || sym.demangled.to_ascii_lowercase().contains(&needle))
+        {
+            similar.push(sym.demangled);
+        }
+        true
+    })?;
+    match exact.len() {
+        1 => Ok(exact.remove(0)),
+        0 => {
+            let hint = if similar.is_empty() {
+                String::new()
+            } else {
+                format!("；名称相近的符号：{}", similar.join(", "))
+            };
+            Err(format!("未在 {} 中找到符号 `{target}`{hint}", elf_path.display()))
+        }
+        _ => {
+            let list: Vec<String> = exact
+                .iter()
+                .map(|s| format!("{} ({}, {} 字节)", s.address, s.kind, s.size))
+                .collect();
+            Err(format!(
+                "符号 `{target}` 存在多个同名定义（通常是不同文件中的 static），请改用地址访问：{}",
+                list.join(", ")
+            ))
+        }
     }
-    all.into_iter()
-        .next()
-        .ok_or_else(|| format!("未在 {} 中找到符号 `{target}`", elf_path.display()))
 }
 
 pub fn parse_keil_map_footprint(map_path: &Path) -> Option<MemoryFootprint> {
@@ -500,21 +547,23 @@ pub fn compute_footprint(
             let elf = elf_path.filter(|p| p.is_file())?;
             let summary = inspect_elf(elf).ok()?;
             let mut ro_code = 0u64;
+            let mut ro_data = 0u64;
             let mut rw_data = 0u64;
             let mut zi_data = 0u64;
             for sec in &summary.sections {
                 match sec.kind.as_str() {
                     "text" => ro_code += sec.size,
+                    "rodata" => ro_data += sec.size,
                     "data" => rw_data += sec.size,
                     "bss" => zi_data += sec.size,
                     _ => {}
                 }
             }
             Some(MemoryFootprint {
-                flash_used_bytes: ro_code + rw_data,
+                flash_used_bytes: ro_code + ro_data + rw_data,
                 ram_used_bytes: rw_data + zi_data,
                 ro_code_bytes: ro_code,
-                ro_data_bytes: 0,
+                ro_data_bytes: ro_data,
                 rw_data_bytes: rw_data,
                 zi_data_bytes: zi_data,
                 flash_limit_bytes: None,
@@ -590,5 +639,31 @@ mod tests {
             ElfSymbolizer::clean_dwarf_file(Some("/src/app.c")).as_deref(),
             Some("/src/app.c")
         );
+    }
+
+    const FIXTURE: &str = "tests/fixtures/cortex_m4.elf";
+
+    #[test]
+    fn find_symbol_requires_exact_name_and_lists_candidates() {
+        let p = Path::new(FIXTURE);
+        let err = find_symbol(p, "speed_limit").unwrap_err();
+        assert!(err.contains("motor_speed_limit_max"), "{err}");
+        let sym = find_symbol(p, "motor_speed_limit_max").unwrap();
+        assert_eq!((sym.size, sym.kind.as_str()), (4, "data"));
+        assert_eq!(find_symbol(p, "flag").unwrap().size, 1);
+    }
+
+    #[test]
+    fn find_symbol_rejects_ambiguous_static_names() {
+        let err = find_symbol(Path::new(FIXTURE), "dup_state").unwrap_err();
+        assert!(err.contains("多个同名定义"), "{err}");
+    }
+
+    #[test]
+    fn elf_footprint_keeps_rodata_out_of_ram() {
+        let fp = compute_footprint(Some(Path::new(FIXTURE)), None, None, None).unwrap();
+        assert!(fp.ro_data_bytes >= 16 * 1024);
+        assert!(fp.ram_used_bytes < 2 * 1024, "ram={}", fp.ram_used_bytes);
+        assert!(fp.flash_used_bytes > 16 * 1024);
     }
 }

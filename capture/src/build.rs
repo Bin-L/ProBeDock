@@ -1,6 +1,7 @@
 use crate::discover::{discover_environment, discover_tooling, ToolingDiscovery};
 use crate::elf::resolve_rtt_address;
 use crate::keil::{
+    hex_is_current,
     build_uvprojx, inspect_uvprojx, normalize_jlink_device, parse_keil_build_log,
     run_command_captured, BuildDiagnostic, BuildResult,
 };
@@ -8,7 +9,7 @@ use regex::Regex;
 use roxmltree::Document;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -390,8 +391,9 @@ pub fn inspect_project(
         }
         ProjectKind::Cmake => {
             let presets = parse_cmake_presets(&proj_dir);
-            let build_dir = locate_cmake_build_dir(&proj_dir, None);
-            let execs = parse_cmake_file_api_executables(&build_dir.join(".cmake").join("api").join("v1").join("reply"));
+            let build_dir =
+                locate_cmake_build_dir(&proj_dir, presets.first().map(String::as_str));
+            let execs = parse_cmake_file_api_executables(&cmake_reply_dir(&build_dir));
             let targets = if execs.is_empty() {
                 vec![GenericTargetInfo {
                     name: presets
@@ -410,13 +412,9 @@ pub fn inspect_project(
             } else {
                 execs
                     .into_iter()
-                    .map(|elf| {
-                        let name = elf
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("firmware")
-                            .to_owned();
-                        let hex = sibling_with_ext(&elf, "hex").filter(|p| p.is_file());
+                    .map(|CmakeExecutable { name, path: elf }| {
+                        let hex =
+                            sibling_with_ext(&elf, "hex").filter(|p| hex_is_current(p, &elf));
                         let map = sibling_with_ext(&elf, "map").filter(|p| p.is_file());
                         let rtt = resolve_rtt_address(Some(&elf), map.as_deref())
                             .map(|a| format!("0x{a:08X}"));
@@ -664,8 +662,65 @@ fn augmented_path_env(tooling: &ToolingDiscovery, custom_uv4: Option<&str>) -> O
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
+fn cmake_reply_dir(build_dir: &Path) -> PathBuf {
+    build_dir.join(".cmake").join("api").join("v1").join("reply")
+}
+
+/// 读取 preset（含 inherits 继承链）声明的 binaryDir。含无法展开的宏时返回 None，走常规探测。
+fn cmake_preset_binary_dir(project_dir: &Path, preset: &str) -> Option<PathBuf> {
+    let mut all: BTreeMap<String, Value> = BTreeMap::new();
+    for file in ["CMakePresets.json", "CMakeUserPresets.json"] {
+        let Ok(raw) = fs::read_to_string(project_dir.join(file)) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        for item in val["configurePresets"].as_array().into_iter().flatten() {
+            if let Some(name) = item["name"].as_str() {
+                all.insert(name.to_owned(), item.clone());
+            }
+        }
+    }
+    fn lookup(all: &BTreeMap<String, Value>, name: &str, depth: u8) -> Option<String> {
+        let item = all.get(name)?;
+        if let Some(dir) = item["binaryDir"].as_str() {
+            return Some(dir.to_owned());
+        }
+        if depth >= 8 {
+            return None;
+        }
+        match &item["inherits"] {
+            Value::String(parent) => lookup(all, parent, depth + 1),
+            Value::Array(parents) => parents
+                .iter()
+                .filter_map(Value::as_str)
+                .find_map(|parent| lookup(all, parent, depth + 1)),
+            _ => None,
+        }
+    }
+    let raw = lookup(&all, preset, 0)?;
+    let name_of = |p: &Path| p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+    let expanded = raw
+        .replace("${sourceDir}", &project_dir.display().to_string())
+        .replace(
+            "${sourceParentDir}",
+            &project_dir.parent().unwrap_or(project_dir).display().to_string(),
+        )
+        .replace("${sourceDirName}", &name_of(project_dir))
+        .replace("${presetName}", preset);
+    if expanded.contains('$') {
+        return None;
+    }
+    let dir = PathBuf::from(expanded);
+    Some(if dir.is_absolute() { dir } else { project_dir.join(dir) })
+}
+
 fn locate_cmake_build_dir(project_dir: &Path, preset_or_dir: Option<&str>) -> PathBuf {
     if let Some(name) = preset_or_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(dir) = cmake_preset_binary_dir(project_dir, name) {
+            return dir;
+        }
         let explicit = PathBuf::from(name);
         if explicit.is_absolute() || explicit.join("CMakeCache.txt").is_file() {
             return explicit;
@@ -696,7 +751,123 @@ fn ensure_cmake_file_api_query(build_dir: &Path) {
     }
 }
 
-pub fn parse_cmake_file_api_executables(reply_dir: &Path) -> Vec<PathBuf> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmakeExecutable {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// 拆分 CMake 的 target_name：支持 `preset`、`目标名` 以及 `preset::目标名`。
+fn split_cmake_target(raw: Option<&str>, presets: &[String]) -> (Option<String>, Option<String>) {
+    let first = presets.first().cloned();
+    let Some(t) = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    else {
+        return (first, None);
+    };
+    if let Some((preset, exec)) = t.split_once("::") {
+        return (Some(preset.to_owned()), Some(exec.to_owned()));
+    }
+    if presets.iter().any(|p| p == t) {
+        (Some(t.to_owned()), None)
+    } else {
+        (first, Some(t.to_owned()))
+    }
+}
+
+/// 从 CMake 可执行目标里选出唯一产物。多个候选且未指明时不猜测，返回说明文字。
+fn select_cmake_artifact(
+    execs: &[CmakeExecutable],
+    wanted: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let built: Vec<&CmakeExecutable> = execs.iter().filter(|e| e.path.is_file()).collect();
+    let newest = |list: &[&CmakeExecutable]| {
+        list.iter()
+            .max_by_key(|e| fs::metadata(&e.path).and_then(|m| m.modified()).ok())
+            .map(|e| e.path.clone())
+    };
+    if let Some(w) = wanted {
+        let hits: Vec<&CmakeExecutable> = built
+            .iter()
+            .copied()
+            .filter(|e| {
+                e.name.eq_ignore_ascii_case(w)
+                    || e.path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(w))
+            })
+            .collect();
+        if !hits.is_empty() {
+            return Ok(newest(&hits));
+        }
+        return Err(format!("CMake 目标 `{w}` 没有生成可执行固件"));
+    }
+    let names: BTreeSet<&str> = built.iter().map(|e| e.name.as_str()).collect();
+    if names.len() > 1 {
+        return Err(format!(
+            "工程包含多个可执行目标，请在 target_name 中指定其一（可写成 preset::目标名）：{}",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(newest(&built))
+}
+
+/// 增量编译没有重新链接时，产物的修改时间早于本次编译。此时在工程目录里查找已有产物；
+/// 只有能唯一确定（或能按配置名筛出唯一一个）时才采用，否则交给用户指定。
+fn find_existing_artifact(
+    root: &Path,
+    exts: &[&str],
+    config: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let mut hits = find_recent_binaries(root, SystemTime::UNIX_EPOCH, exts);
+    if let Some(cfg) = config
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    {
+        let tokens: Vec<&str> = cfg.split(['.', '+']).filter(|t| !t.is_empty()).collect();
+        hits.retain(|p| {
+            let rel = p.strip_prefix(root).unwrap_or(p);
+            let parts: Vec<String> = rel
+                .iter()
+                .map(|c| c.to_string_lossy().to_ascii_lowercase())
+                .collect();
+            tokens.iter().all(|t| {
+                let t = t.to_ascii_lowercase();
+                parts
+                    .iter()
+                    .any(|part| *part == t || part.split('.').next() == Some(t.as_str()))
+            })
+        });
+    }
+    match hits.len() {
+        0 => Ok(None),
+        1 => Ok(hits.pop()),
+        _ => Err(format!(
+            "本次编译没有更新产物，且工程内存在多个候选固件，请指定目标/配置名，或显式传入 firmware_path：{}",
+            hits.iter()
+                .take(6)
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn locate_artifact(
+    root: &Path,
+    started_wall: SystemTime,
+    exts: &[&str],
+    config: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    match find_recent_binaries(root, started_wall, exts).into_iter().next() {
+        Some(p) => Ok(Some(p)),
+        None => find_existing_artifact(root, exts, config),
+    }
+}
+
+pub fn parse_cmake_file_api_executables(reply_dir: &Path) -> Vec<CmakeExecutable> {
     let Ok(entries) = fs::read_dir(reply_dir) else {
         return Vec::new();
     };
@@ -770,8 +941,19 @@ pub fn parse_cmake_file_api_executables(reply_dir: &Path) -> Vec<PathBuf> {
                         } else {
                             p
                         };
-                        if !out.contains(&resolved) {
-                            out.push(resolved);
+                        let name = tval["name"]
+                            .as_str()
+                            .map(ToOwned::to_owned)
+                            .or_else(|| {
+                                resolved.file_stem().and_then(|s| s.to_str()).map(ToOwned::to_owned)
+                            })
+                            .unwrap_or_else(|| "firmware".to_owned());
+                        let exec = CmakeExecutable {
+                            name,
+                            path: resolved,
+                        };
+                        if !out.contains(&exec) {
+                            out.push(exec);
                         }
                     }
                 }
@@ -794,12 +976,7 @@ fn build_cmake(
         .ok_or_else(|| "未检测到 cmake.exe（支持 STM32CubeCLT 内置或系统安装的 CMake）".to_owned())?;
     let project_dir = cmake_lists_path.parent().unwrap_or(Path::new("."));
     let presets = parse_cmake_presets(project_dir);
-    let selected_preset = req
-        .target_name
-        .map(str::trim)
-        .filter(|s| presets.iter().any(|p| p == *s))
-        .map(ToOwned::to_owned)
-        .or_else(|| presets.first().cloned());
+    let (selected_preset, exec_target) = split_cmake_target(req.target_name, &presets);
 
     let mut build_dir = locate_cmake_build_dir(project_dir, selected_preset.as_deref());
     let env_path = augmented_path_env(tooling, req.custom_uv4_path);
@@ -847,6 +1024,7 @@ fn build_cmake(
                 hex_path: None,
                 map_path: None,
                 firmware_path: None,
+                artifact_note: None,
                 rtt_address: None,
                 flash_limit_bytes: None,
                 ram_limit_bytes: None,
@@ -868,11 +1046,7 @@ fn build_cmake(
     if req.rebuild {
         bld.arg("--clean-first");
     }
-    if let Some(t) = req
-        .target_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && selected_preset.as_deref() != Some(*s) && *s != "default")
-    {
+    if let Some(t) = exec_target.as_deref() {
         bld.arg("--target").arg(t);
     }
 
@@ -881,11 +1055,12 @@ fn build_cmake(
     combined_log.push_str(&out);
 
     let (diags, errors, warnings) = parse_gcc_clang_diagnostics(&combined_log);
-    let reply_dir = build_dir.join(".cmake").join("api").join("v1").join("reply");
-    let mut execs = parse_cmake_file_api_executables(&reply_dir);
-    if execs.is_empty() {
-        execs = find_recent_binaries(&build_dir, started_wall, &["elf", "axf"]);
-    }
+    let execs = parse_cmake_file_api_executables(&cmake_reply_dir(&build_dir));
+    let artifact = if execs.is_empty() {
+        locate_artifact(&build_dir, started_wall, &["elf", "axf"], None)
+    } else {
+        select_cmake_artifact(&execs, exec_target.as_deref())
+    };
 
     finalize_generic_build(
         "cmake",
@@ -901,7 +1076,7 @@ fn build_cmake(
         errors,
         warnings,
         &combined_log,
-        execs.into_iter().next(),
+        artifact,
         &build_dir,
         started_wall,
         req,
@@ -939,9 +1114,7 @@ fn build_cbuild(
 
     let (code, timed_out, out) = run_command_captured(&mut cmd, req.timeout_secs, "cbuild")?;
     let (diags, errors, warnings) = parse_gcc_clang_diagnostics(&out);
-    let recent_elf = find_recent_binaries(project_dir, started_wall, &["axf", "elf"])
-        .into_iter()
-        .next();
+    let artifact = locate_artifact(project_dir, started_wall, &["axf", "elf"], req.target_name);
 
     finalize_generic_build(
         "cbuild",
@@ -955,7 +1128,7 @@ fn build_cbuild(
         errors,
         warnings,
         &out,
-        recent_elf,
+        artifact,
         project_dir,
         started_wall,
         req,
@@ -990,9 +1163,7 @@ fn build_iar(
 
     let (code, timed_out, out) = run_command_captured(&mut cmd, req.timeout_secs, "iarbuild")?;
     let (diags, errors, warnings) = parse_iar_diagnostics(&out);
-    let recent_elf = find_recent_binaries(project_dir, started_wall, &["out", "elf"])
-        .into_iter()
-        .next();
+    let artifact = locate_artifact(project_dir, started_wall, &["out", "elf"], Some(cfg_name));
 
     finalize_generic_build(
         "iar",
@@ -1006,7 +1177,7 @@ fn build_iar(
         errors,
         warnings,
         &out,
-        recent_elf,
+        artifact,
         project_dir,
         started_wall,
         req,
@@ -1065,11 +1236,29 @@ fn build_cargo(
         errors,
         warnings,
         &text_log,
-        exec_path,
+        Ok(exec_path),
         project_dir,
         started_wall,
         req,
     )
+}
+
+/// 通过系统 shell 执行用户填写的整行命令。Windows 上必须原样传递，
+/// 否则带引号的路径（如 `"C:\\My Tools\\x.bat" arg`）会被二次转义而无法执行。
+pub(crate) fn shell_command(line: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd.exe");
+        c.raw_arg("/S /C").raw_arg(format!("\"{line}\""));
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(line);
+        c
+    }
 }
 
 fn build_custom(
@@ -1086,15 +1275,7 @@ fn build_custom(
         .ok_or_else(|| "自定义构建模式下必须在设置中填写 custom_build_cmd".to_owned())?;
     let env_path = augmented_path_env(tooling, req.custom_uv4_path);
 
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/C").arg(custom_cmd);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(custom_cmd);
-        c
-    };
+    let mut cmd = shell_command(custom_cmd);
     cmd.current_dir(work_dir).env("PATH", &env_path);
 
     let (code, timed_out, out) =
@@ -1115,11 +1296,14 @@ fn build_custom(
         .map(PathBuf::from)
         .filter(|p| p.is_file());
 
-    let recent_elf = explicit_fw.clone().or_else(|| {
-        find_recent_binaries(work_dir, started_wall, &["axf", "elf", "hex", "bin"])
-            .into_iter()
-            .next()
-    });
+    // 只有「自定义命令」模式才用手填的固件路径作为产物；其余工具链的产物都由工程自身决定。
+    let artifact = match explicit_fw {
+        Some(p) => Ok(Some(p)),
+        None => match locate_artifact(work_dir, started_wall, &["axf", "elf"], None) {
+            Ok(None) => locate_artifact(work_dir, started_wall, &["hex", "bin"], None),
+            other => other,
+        },
+    };
 
     finalize_generic_build(
         "custom",
@@ -1133,7 +1317,7 @@ fn build_custom(
         errors,
         warnings,
         &out,
-        recent_elf,
+        artifact,
         work_dir,
         started_wall,
         req,
@@ -1153,64 +1337,77 @@ fn finalize_generic_build(
     errors: u32,
     warnings: u32,
     raw_log: &str,
-    primary_elf: Option<PathBuf>,
+    artifact: Result<Option<PathBuf>, String>,
     search_root: &Path,
     started_wall: SystemTime,
     req: &BuildRequest<'_>,
 ) -> Result<BuildResult, String> {
-    let custom_fw = req
-        .custom_firmware_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
-
-    let mut elf_p = primary_elf.filter(|p| p.is_file());
-    let mut hex_p = elf_p
+    let (primary, mut artifact_note) = match artifact {
+        Ok(p) => (p.filter(|p| p.is_file()), None),
+        Err(note) => (None, Some(note)),
+    };
+    let ext = primary
         .as_deref()
-        .and_then(|e| sibling_with_ext(e, "hex"))
-        .filter(|p| p.is_file());
-    if hex_p.is_none() {
-        hex_p = find_recent_binaries(search_root, started_wall, &["hex"])
-            .into_iter()
-            .next();
-    }
-    let mut map_p = elf_p
+        .and_then(|p| p.extension())
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (elf_p, hex_p) = match ext.as_str() {
+        "hex" | "ihex" => (
+            primary
+                .as_deref()
+                .and_then(|h| ["axf", "elf"].iter().find_map(|e| sibling_with_ext(h, e)))
+                .filter(|p| p.is_file()),
+            primary.clone(),
+        ),
+        "bin" => (
+            primary
+                .as_deref()
+                .and_then(|h| ["axf", "elf"].iter().find_map(|e| sibling_with_ext(h, e)))
+                .filter(|p| p.is_file()),
+            None,
+        ),
+        _ => {
+            let hex = primary.as_deref().and_then(|elf| {
+                sibling_with_ext(elf, "hex")
+                    .filter(|h| hex_is_current(h, elf))
+                    .or_else(|| {
+                        // HEX 可能输出到别的目录；只采用本次编译新生成且唯一的那个。
+                        let mut fresh = find_recent_binaries(search_root, started_wall, &["hex"]);
+                        (fresh.len() == 1).then(|| fresh.remove(0))
+                    })
+            });
+            (primary.clone(), hex)
+        }
+    };
+    let map_p = primary
         .as_deref()
         .and_then(|e| sibling_with_ext(e, "map"))
-        .filter(|p| p.is_file());
-    if map_p.is_none() {
-        map_p = find_recent_binaries(search_root, started_wall, &["map"])
-            .into_iter()
-            .next();
-    }
-
-    if let Some(cf) = custom_fw {
-        let is_hex = cf
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("hex"));
-        if is_hex {
-            hex_p = Some(cf);
-        } else if elf_p.is_none() {
-            elf_p = Some(cf);
-        }
-    }
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let mut fresh = find_recent_binaries(search_root, started_wall, &["map"]);
+            (fresh.len() == 1).then(|| fresh.remove(0))
+        });
 
     let firmware_path = hex_p
         .as_ref()
-        .or(elf_p.as_ref())
+        .or(primary.as_ref())
         .map(|p| p.display().to_string());
     let rtt_addr = resolve_rtt_address(elf_p.as_deref(), map_p.as_deref())
         .map(|a| format!("0x{a:08X}"));
 
     let exit_ok = exit_code == Some(0);
-    let success = !timed_out && exit_ok && errors == 0 && firmware_path.is_some();
+    // 编译是否成功只看工具链；找不到产物单独说明，不能伪装成「失败且 0 个错误」。
+    let success = !timed_out && exit_ok && errors == 0;
+    if success && firmware_path.is_none() && artifact_note.is_none() {
+        artifact_note = Some("编译成功，但没有找到固件产物，请显式指定 firmware_path".to_owned());
+    }
     let summary_line = Some(format!(
-        "[{toolchain}] {} - {} error(s), {} warning(s)",
+        "[{toolchain}] {} - {} error(s), {} warning(s){}",
         if success { "Build succeeded" } else { "Build failed" },
         errors,
-        warnings
+        warnings,
+        artifact_note.as_deref().map(|n| format!(" · {n}")).unwrap_or_default()
     ));
 
     Ok(BuildResult {
@@ -1235,6 +1432,7 @@ fn finalize_generic_build(
         hex_path: hex_p.map(|p| p.display().to_string()),
         map_path: map_p.map(|p| p.display().to_string()),
         firmware_path,
+        artifact_note,
         rtt_address: rtt_addr,
         flash_limit_bytes: None,
         ram_limit_bytes: None,
@@ -1602,8 +1800,126 @@ Total number of warnings: 1
 
         let execs = parse_cmake_file_api_executables(&reply);
         assert_eq!(execs.len(), 1);
-        assert!(execs[0].ends_with("app.elf"));
+        assert_eq!(execs[0].name, "app");
+        assert!(execs[0].path.ends_with("app.elf"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("pd_build_{tag}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn file(&self, rel: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"x").unwrap();
+            p
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn age(p: &Path, secs: u64) {
+        let f = fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(secs)).unwrap();
+    }
+
+    fn finalize(root: &Path, artifact: Result<Option<PathBuf>, String>, fw: Option<&str>) -> BuildResult {
+        let req = BuildRequest {
+            project_path: None,
+            toolchain: None,
+            target_name: None,
+            rebuild: false,
+            timeout_secs: 10,
+            custom_uv4_path: None,
+            custom_build_cmd: None,
+            custom_firmware_path: fw,
+            device_hint: None,
+        };
+        finalize_generic_build(
+            "cmake", root, "app", "cmake", Some(0), false, Duration::ZERO, Vec::new(), 0, 0, "",
+            artifact, root, SystemTime::now(), &req,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn build_result_never_reports_firmware_of_another_project() {
+        let (a, b) = (TempDir::new("proj_a"), TempDir::new("proj_b"));
+        let old = a.file("A.hex").display().to_string();
+        let elf = b.file("B.elf");
+        let res = finalize(&b.0, Ok(Some(elf.clone())), Some(&old));
+        assert_eq!(res.firmware_path, Some(elf.display().to_string()));
+        assert_eq!(res.hex_path, None);
+    }
+
+    #[test]
+    fn stale_hex_next_to_newer_elf_is_ignored() {
+        let d = TempDir::new("stale_hex");
+        let (elf, hex) = (d.file("app.elf"), d.file("app.hex"));
+        age(&hex, 3600);
+        let res = finalize(&d.0, Ok(Some(elf.clone())), None);
+        assert_eq!(res.firmware_path, Some(elf.display().to_string()));
+        age(&elf, 7200);
+        let res = finalize(&d.0, Ok(Some(elf)), None);
+        assert_eq!(res.firmware_path, Some(hex.display().to_string()));
+    }
+
+    #[test]
+    fn incremental_build_without_relink_still_succeeds() {
+        let d = TempDir::new("incremental");
+        let debug = d.file("Debug/Exe/app.out");
+        let release = d.file("Release/Exe/app.out");
+        age(&debug, 3600);
+        age(&release, 1800);
+        let found = locate_artifact(&d.0, SystemTime::now(), &["out"], Some("Debug"));
+        assert_eq!(found, Ok(Some(debug.clone())));
+        let res = finalize(&d.0, found, None);
+        assert!(res.success);
+        assert_eq!(res.firmware_path, Some(debug.display().to_string()));
+
+        // 无法唯一确定时：编译仍算成功，但不猜固件。
+        let ambiguous = locate_artifact(&d.0, SystemTime::now(), &["out"], None);
+        let res = finalize(&d.0, ambiguous, None);
+        assert!(res.success && res.firmware_path.is_none());
+        assert!(res.artifact_note.unwrap().contains("多个候选"));
+    }
+
+    #[test]
+    fn cmake_picks_requested_executable_and_preset_binary_dir() {
+        let d = TempDir::new("cmake_sel");
+        let exec = |n: &str| CmakeExecutable {
+            name: n.into(),
+            path: d.file(&format!("{n}.elf")),
+        };
+        let execs = [exec("bootloader"), exec("app")];
+        assert_eq!(select_cmake_artifact(&execs, Some("app")), Ok(Some(execs[1].path.clone())));
+        assert!(select_cmake_artifact(&execs, None).unwrap_err().contains("app, bootloader"));
+        assert_eq!(select_cmake_artifact(&execs[..1], None), Ok(Some(execs[0].path.clone())));
+
+        let presets = ["Debug".to_owned(), "Release".to_owned()];
+        let split = |t| split_cmake_target(t, &presets);
+        assert_eq!(split(Some("Release")), (Some("Release".into()), None));
+        assert_eq!(split(Some("app")), (Some("Debug".into()), Some("app".into())));
+        assert_eq!(split(Some("Release::app")), (Some("Release".into()), Some("app".into())));
+
+        fs::write(
+            d.0.join("CMakePresets.json"),
+            r#"{"configurePresets":[
+                {"name":"base","hidden":true,"binaryDir":"${sourceDir}/out/${presetName}"},
+                {"name":"Release","inherits":["base"]},
+                {"name":"Env","binaryDir":"$env{X}/b"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(locate_cmake_build_dir(&d.0, Some("Release")), d.0.join("out/Release"));
+        assert_eq!(cmake_preset_binary_dir(&d.0, "Env"), None);
     }
 }

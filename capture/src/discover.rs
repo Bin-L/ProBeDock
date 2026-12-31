@@ -1,4 +1,5 @@
 use serde::Serialize;
+#[cfg(windows)]
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -292,6 +293,7 @@ pub fn decode_windows_text(bytes: &[u8]) -> String {
     decoded.into_owned()
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn format_segger_version(raw: u32) -> String {
     let major = raw / 10000;
     let minor = (raw / 100) % 100;
@@ -1145,8 +1147,9 @@ mod tests {
 
     #[test]
     fn sorts_jlink_v1000_above_v926() {
-        let p926 = PathBuf::from(r"C:\Program Files\SEGGER\JLink_V926");
-        let p1000 = PathBuf::from(r"C:\Program Files\SEGGER\JLink_V1000");
+        let root = Path::new("SEGGER");
+        let p926 = root.join("JLink_V926");
+        let p1000 = root.join("JLink_V1000");
         assert!(jlink_dir_sort_key(&p1000) > jlink_dir_sort_key(&p926));
     }
 

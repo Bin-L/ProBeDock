@@ -8,6 +8,7 @@ import type {
   LogPage,
   SessionFileSummary,
   SessionReadPage,
+  SkippedRegister,
   SerialPortInfo,
   SvdPeripheralSummary,
   TargetDiagnosis,
@@ -436,6 +437,7 @@ export const api = {
     base_address: string;
     truncated?: boolean;
     registers: DecodedRegisterValue[];
+    skipped?: SkippedRegister[];
   }> {
     if (isDesktop()) {
       return window.__TAURI__!.core.invoke("read_peripheral", {

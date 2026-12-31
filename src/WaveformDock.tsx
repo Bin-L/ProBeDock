@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatClock } from "./logUtils";
 import {
+  axisIndexAt,
+  axisValueAt,
+  buildTimeAxis,
   clampViewWindow,
   collectChannelPoints,
   computeSeriesRange,
   formatAxisNum,
+  formatSpan,
   summarizeTelemetrySeries,
   telemetryToCsv,
   type TelemetrySample,
@@ -32,6 +36,7 @@ interface DragState {
   curY: number;
   baseStart: number;
   baseEnd: number;
+  baseAxis: Float64Array | null;
   baseYRange: [number, number] | null;
 }
 
@@ -56,6 +61,7 @@ export function WaveformDock({
   const [yRange, setYRange] = useState<[number, number] | null>(null);
   const [dragTool, setDragTool] = useState<DragTool>("zoom");
   const [scaleMode, setScaleMode] = useState<ScaleMode>("independent");
+  const [timeAxis, setTimeAxis] = useState(true);
   const [hiddenChannels, setHiddenChannels] = useState<Set<string>>(() => new Set());
   const [hoveredChannel, setHoveredChannel] = useState<string | null>(null);
   const [showTable, setShowTable] = useState(false);
@@ -69,6 +75,9 @@ export function WaveformDock({
   // While paused, freeze an immutable snapshot so ring-buffer eviction (.slice(-4000)) never shifts the graph.
   const plotSamples = frozenSamples ?? samples;
   const liveTotalCount = totalCount ?? samples.length;
+
+  // 视图窗口始终用样本序号保存；时间轴模式只改变序号与横坐标之间的换算。
+  const axis = useMemo(() => (timeAxis ? buildTimeAxis(plotSamples) : null), [timeAxis, plotSamples]);
 
   const stats = useMemo(() => summarizeTelemetrySeries(plotSamples), [plotSamples]);
 
@@ -235,13 +244,18 @@ export function WaveformDock({
       const rect = canvas.getBoundingClientRect();
       const { leftPad, plotW } = layoutRef.current;
       const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left - leftPad) / Math.max(1, plotW)));
-      const span = Math.max(3, viewEnd - viewStart);
+      const a0 = axisValueAt(axis, viewStart);
+      const a1 = axisValueAt(axis, viewEnd);
+      const span = Math.max(1e-6, a1 - a0);
+      const toView = (from: number, to: number) =>
+        clampViewWindow(plotSamples.length, axisIndexAt(axis, from), axisIndexAt(axis, to), 3);
 
       if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
         const delta = e.shiftKey ? e.deltaY : e.deltaX;
-        const shift = (delta / 360) * span;
-        const next = clampViewWindow(plotSamples.length, viewStart + shift, viewEnd + shift, 3);
-        enterPause(next);
+        const bounds = [axisValueAt(axis, 0), axisValueAt(axis, plotSamples.length - 1)];
+        // 平移到边界时保持窗口宽度不变。
+        const shift = Math.min(bounds[1] - a1, Math.max(bounds[0] - a0, (delta / 360) * span));
+        enterPause(toView(a0 + shift, a1 + shift));
         return;
       }
 
@@ -255,19 +269,14 @@ export function WaveformDock({
       }
 
       const factor = e.deltaY > 0 ? 1.25 : 1 / 1.25;
-      const nextSpan = Math.min(plotSamples.length - 1, Math.max(3, span * factor));
-      const anchor = viewStart + span * ratio;
-      const next = clampViewWindow(
-        plotSamples.length,
-        anchor - nextSpan * ratio,
-        anchor + nextSpan * (1 - ratio),
-        3
-      );
+      const nextSpan = span * factor;
+      const anchor = a0 + span * ratio;
+      const next = toView(anchor - nextSpan * ratio, anchor + nextSpan * (1 - ratio));
       enterPause(next);
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
-  }, [plotSamples.length, viewStart, viewEnd, scaleMode, channelRanges, visibleNames, enterPause]);
+  }, [plotSamples.length, axis, viewStart, viewEnd, scaleMode, channelRanges, visibleNames, enterPause]);
 
   // Draw waveform grid, continuous multi-channel lines, markers, selection box & crosshair.
   useLayoutEffect(() => {
@@ -311,7 +320,10 @@ export function WaveformDock({
 
     const loIdx = Math.max(0, Math.floor(viewStart));
     const hiIdx = Math.min(plotSamples.length - 1, Math.ceil(viewEnd));
-    const span = Math.max(1e-6, viewEnd - viewStart);
+    const axisStart = axisValueAt(axis, viewStart);
+    const axisSpan = Math.max(1e-6, axisValueAt(axis, viewEnd) - axisStart);
+    const xOf = (index: number) =>
+      leftPad + ((axisValueAt(axis, index) - axisStart) / axisSpan) * plotW;
     const showDots = viewEnd - viewStart <= 75;
     const primaryRange = channelRanges.get(primaryName) ?? { min: -1, max: 1 };
 
@@ -323,6 +335,10 @@ export function WaveformDock({
       const endText = `#${hiIdx + 1} (${formatClock(plotSamples[hiIdx].ts)})`;
       const tw = ctx.measureText(endText).width;
       ctx.fillText(endText, Math.max(leftPad + 120, leftPad + plotW - tw), h - 4);
+      if (axis && plotW > 420) {
+        const mid = `⟷ ${formatSpan(axisSpan)}`;
+        ctx.fillText(mid, leftPad + (plotW - ctx.measureText(mid).width) / 2, h - 4);
+      }
     }
 
     if (scaleMode === "stacked") {
@@ -389,7 +405,7 @@ export function WaveformDock({
         ctx.lineWidth = isSpot ? 2.4 : 1.7;
         ctx.beginPath();
         entry.pts.forEach((pt, idx) => {
-          const x = leftPad + ((pt.index - viewStart) / span) * plotW;
+          const x = xOf(pt.index);
           const y = entry.isFlat
             ? laneTop + laneInnerH * 0.5
             : laneTop + 3 + (laneInnerH - 6) * (1 - (pt.value - entry.range.min) / yr);
@@ -400,7 +416,7 @@ export function WaveformDock({
 
         if (showDots || entry.pts.length === 1) {
           for (const pt of entry.pts) {
-            const x = leftPad + ((pt.index - viewStart) / span) * plotW;
+            const x = xOf(pt.index);
             const y = entry.isFlat
               ? laneTop + laneInnerH * 0.5
               : laneTop + 3 + (laneInnerH - 6) * (1 - (pt.value - entry.range.min) / yr);
@@ -414,7 +430,7 @@ export function WaveformDock({
 
       // Shared hover crosshair across all tracks
       if (hoverIdx !== null && hoverIdx >= loIdx && hoverIdx <= hiIdx) {
-        const cx = leftPad + ((hoverIdx - viewStart) / span) * plotW;
+        const cx = xOf(hoverIdx);
         ctx.strokeStyle = "rgba(148, 163, 184, 0.7)";
         ctx.setLineDash([3, 3]);
         ctx.beginPath();
@@ -491,7 +507,7 @@ export function WaveformDock({
       ctx.beginPath();
       let lastY = topPad + plotH * 0.5;
       entry.pts.forEach((pt, idx) => {
-        const x = leftPad + ((pt.index - viewStart) / span) * plotW;
+        const x = xOf(pt.index);
         const y = computeY(name, pt.value);
         lastY = y;
         if (idx === 0) ctx.moveTo(x, y);
@@ -501,7 +517,7 @@ export function WaveformDock({
 
       if (showDots || entry.pts.length === 1) {
         for (const pt of entry.pts) {
-          const x = leftPad + ((pt.index - viewStart) / span) * plotW;
+          const x = xOf(pt.index);
           const y = computeY(name, pt.value);
           ctx.beginPath();
           ctx.arc(x, y, entry.pts.length === 1 ? 3.5 : 2.3, 0, Math.PI * 2);
@@ -519,7 +535,7 @@ export function WaveformDock({
 
     // Hover crosshair & highlighted points
     if (hoverIdx !== null && hoverIdx >= loIdx && hoverIdx <= hiIdx) {
-      const cx = leftPad + ((hoverIdx - viewStart) / span) * plotW;
+      const cx = xOf(hoverIdx);
       ctx.strokeStyle = "rgba(148, 163, 184, 0.65)";
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -572,7 +588,7 @@ export function WaveformDock({
       ctx.fillText(tag.text, leftPad + plotW + 6, clampedY, Math.max(24, rightPad - 8));
       ctx.restore();
     }
-  }, [plotSamples, allNames, visibleNames, activeVisibleNames, windowSeries, primaryName, hoveredChannel, viewStart, viewEnd, channelRanges, hoverIdx, dragRect, scaleMode, stackedHeight]);
+  }, [plotSamples, axis, allNames, visibleNames, activeVisibleNames, windowSeries, primaryName, hoveredChannel, viewStart, viewEnd, channelRanges, hoverIdx, dragRect, scaleMode, stackedHeight]);
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (plotSamples.length < 2 || e.button > 2) return;
@@ -593,6 +609,7 @@ export function WaveformDock({
       curY: y,
       baseStart: viewStart,
       baseEnd: viewEnd,
+      baseAxis: axis,
       baseYRange: curShared ? [curShared.min, curShared.max] : null,
     };
   };
@@ -616,12 +633,16 @@ export function WaveformDock({
         });
       } else {
         const dx = x - st.startX;
-        const span = Math.max(3, st.baseEnd - st.baseStart);
-        const shiftIdx = -(dx / Math.max(1, plotW)) * span;
+        const a0 = axisValueAt(st.baseAxis, st.baseStart);
+        const a1 = axisValueAt(st.baseAxis, st.baseEnd);
+        const min = axisValueAt(st.baseAxis, 0);
+        const max = axisValueAt(st.baseAxis, plotSamples.length - 1);
+        const wanted = -(dx / Math.max(1, plotW)) * (a1 - a0);
+        const shift = Math.min(max - a1, Math.max(min - a0, wanted));
         const next = clampViewWindow(
           plotSamples.length,
-          st.baseStart + shiftIdx,
-          st.baseEnd + shiftIdx,
+          axisIndexAt(st.baseAxis, a0 + shift),
+          axisIndexAt(st.baseAxis, a1 + shift),
           3
         );
         enterPause(next);
@@ -638,7 +659,9 @@ export function WaveformDock({
 
     if (plotSamples.length >= 2 && x >= leftPad && x <= leftPad + plotW) {
       const frac = (x - leftPad) / Math.max(1, plotW);
-      const idx = Math.round(viewStart + frac * (viewEnd - viewStart));
+      const a0 = axisValueAt(axis, viewStart);
+      const a1 = axisValueAt(axis, viewEnd);
+      const idx = Math.round(axisIndexAt(axis, a0 + frac * (a1 - a0)));
       setHoverIdx(Math.max(0, Math.min(plotSamples.length - 1, idx)));
     } else {
       setHoverIdx(null);
@@ -661,12 +684,13 @@ export function WaveformDock({
 
     const x1 = Math.max(0, Math.min(1, (Math.min(st.startX, st.curX) - leftPad) / Math.max(1, plotW)));
     const x2 = Math.max(0, Math.min(1, (Math.max(st.startX, st.curX) - leftPad) / Math.max(1, plotW)));
-    const span = st.baseEnd - st.baseStart;
+    const a0 = axisValueAt(st.baseAxis, st.baseStart);
+    const span = axisValueAt(st.baseAxis, st.baseEnd) - a0;
     if (dx >= 8 && span > 0) {
       const next = clampViewWindow(
         plotSamples.length,
-        st.baseStart + x1 * span,
-        st.baseStart + x2 * span,
+        axisIndexAt(st.baseAxis, a0 + x1 * span),
+        axisIndexAt(st.baseAxis, a0 + x2 * span),
         3
       );
       enterPause(next);
@@ -789,6 +813,16 @@ export function WaveformDock({
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            className="btn xs"
+            aria-pressed={timeAxis}
+            onClick={() => setTimeAxis((v) => !v)}
+            title="时间轴：横向间距反映真实时间，断流会显示为空档；关闭后每个样本等距排列"
+          >
+            {timeAxis ? "时间轴" : "序号轴"}
+          </button>
 
           <select
             className="compact-select xs"

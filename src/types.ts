@@ -25,6 +25,7 @@ export interface LogPage {
 }
 
 export interface AppConfig {
+  config_version?: number;
   jlink_dir: string | null;
   uv4_path: string | null;
   project_path: string | null;
@@ -52,6 +53,24 @@ export interface AppConfig {
   probe_backend?: string;
   rtt_framing?: string;
   uart_framing?: string;
+  boot_banner_regex?: string | null;
+  no_auto_halt?: boolean;
+  auto_unlock_protection?: boolean;
+  auto_lock_protection?: boolean;
+  recordings_max_mb?: number;
+}
+
+export interface JobProgress {
+  kind: "build" | "flash" | string;
+  stage: string;
+  percent: number | null;
+  started_ms: number;
+}
+
+export interface SkippedRegister {
+  name: string;
+  address: string;
+  reason: string;
 }
 
 export interface ProbeListEntry {
@@ -137,6 +156,8 @@ export interface DaemonStatus {
     last: number;
     in_memory: number;
     reset_loop_detected?: boolean;
+    device_reset_count?: number;
+    write_error?: string | null;
   };
   demo: boolean;
   rtt_mode: string;
@@ -177,6 +198,8 @@ export interface DaemonStatus {
   probes: ProbeListEntry[];
   probes_error?: string | null;
   environment: EnvironmentSummary;
+  job?: JobProgress | null;
+  exe_path?: string | null;
 }
 
 export interface GenericTargetInfo {
@@ -272,6 +295,7 @@ export interface BuildResult {
   hex_path: string | null;
   map_path: string | null;
   firmware_path: string | null;
+  artifact_note?: string | null;
   rtt_address: string | null;
   flash_limit_bytes?: number | null;
   ram_limit_bytes?: number | null;
@@ -314,7 +338,15 @@ export interface DecodedRegisterValue {
   }[];
 }
 
+export interface ProtectionReport {
+  unlocked: boolean;
+  locked: boolean;
+  power_cycle_required: boolean;
+  note: string | null;
+}
+
 export interface FlashResult {
+  protection?: ProtectionReport | null;
   firmware_path: string;
   elf_path: string | null;
   rtt_address: string | null;

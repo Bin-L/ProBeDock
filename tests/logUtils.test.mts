@@ -106,3 +106,18 @@ test("TX/RX metadata and split pane transport filtering keep TX in matching UART
   const rttPane = filterRows(rows, { sourceFilter: "RTT", severity: "ALL", keepEpochBanners: true });
   assert.deepEqual(rttPane.rows.map((r) => r.id), [1, 4, 5]);
 });
+
+test("keeps system events but not the other transport's TX in split panes", () => {
+  const rows = [
+    { id: 1, ts: 1, source: "SYS", text: "目标连接中断" },
+    { id: 2, ts: 2, source: "SYS", direction: "tx", channel_name: "UART", text: "TX UART: AT" },
+    { id: 3, ts: 3, source: "UART", text: "OK" },
+    { id: 4, ts: 4, source: "RTT", channel: 0, text: "tick" },
+  ] as Row[];
+  const ids = (sourceFilter: "RTT" | "UART", query = "") =>
+    filterRows(rows, { sourceFilter, includeSystem: true, severity: "ALL", query }).rows.map((r) => r.id);
+  assert.deepEqual(ids("RTT"), [1, 4]);
+  assert.deepEqual(ids("UART"), [1, 2, 3]);
+  assert.deepEqual(ids("RTT", "tick"), [4]);
+  assert.deepEqual(filterRows(rows, { sourceFilter: "RTT", severity: "ALL" }).rows.map((r) => r.id), [4]);
+});

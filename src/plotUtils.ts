@@ -270,6 +270,62 @@ export function computeSeriesRange(values: number[]): { min: number; max: number
   return { min: minY - pad, max: maxY + pad };
 }
 
+/** 一批同时到达的样本，最多向前摊开这么久；更长的间隔说明设备当时没有输出。 */
+const MAX_BATCH_SPREAD_MS = 50;
+
+/**
+ * 为每个样本生成严格递增的时间坐标 (ms)。上位机按批读取，同一批样本的时间戳相同，
+ * 直接作图会挤成一条竖线，因此把它们均匀摊开到上一个时间戳与本批时间戳之间。
+ */
+export function buildTimeAxis(samples: readonly TelemetrySample[]): Float64Array {
+  const axis = new Float64Array(samples.length);
+  let prev: number | null = null;
+  let i = 0;
+  while (i < samples.length) {
+    const ts: number = prev === null ? samples[i].ts : Math.max(samples[i].ts, prev + 1e-3);
+    let end = i + 1;
+    while (end < samples.length && samples[end].ts <= ts) end++;
+    const start: number = prev === null ? ts - 1 : Math.max(prev, ts - MAX_BATCH_SPREAD_MS);
+    const count = end - i;
+    for (let k = 0; k < count; k++) {
+      axis[i + k] = start + ((k + 1) / count) * (ts - start);
+    }
+    prev = ts;
+    i = end;
+  }
+  return axis;
+}
+
+/** 样本序号（可为小数）→ 横轴坐标；`axis` 为 null 表示直接以序号为横轴。 */
+export function axisValueAt(axis: Float64Array | null, index: number): number {
+  if (!axis || axis.length === 0) return index;
+  const lo = Math.min(axis.length - 1, Math.max(0, Math.floor(index)));
+  const hi = Math.min(axis.length - 1, lo + 1);
+  return axis[lo] + (axis[hi] - axis[lo]) * Math.min(1, Math.max(0, index - lo));
+}
+
+/** `axisValueAt` 的反函数，用于把鼠标位置换算回样本序号。 */
+export function axisIndexAt(axis: Float64Array | null, value: number): number {
+  if (!axis || axis.length === 0) return value;
+  const last = axis.length - 1;
+  if (value <= axis[0]) return 0;
+  if (value >= axis[last]) return last;
+  let lo = 0;
+  let hi = last;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (axis[mid] <= value) lo = mid;
+    else hi = mid;
+  }
+  return lo + (value - axis[lo]) / Math.max(1e-9, axis[hi] - axis[lo]);
+}
+
+export function formatSpan(ms: number): string {
+  if (ms >= 60_000) return `${(ms / 60_000).toFixed(1)} min`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${ms.toFixed(ms < 10 ? 2 : 0)} ms`;
+}
+
 export function clampViewWindow(
   total: number,
   start: number,

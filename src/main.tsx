@@ -38,10 +38,17 @@ import type {
   Row,
   SessionFileSummary,
   SessionReadPage,
+  SkippedRegister,
   SvdPeripheralSummary,
   TargetDiagnosis,
   UnifiedProjectInfo,
 } from "./types";
+import {
+  mcpCommandPath,
+  normalizeProjectPath,
+  projectPatch,
+  type ProjectTargetChoice,
+} from "./projectConfig";
 
 const RETAIN = 4000;
 
@@ -73,6 +80,11 @@ const EMPTY_CONFIG: AppConfig = {
   probe_backend: "auto",
   rtt_framing: "line",
   uart_framing: "line",
+  boot_banner_regex: null,
+  no_auto_halt: false,
+  auto_unlock_protection: false,
+  auto_lock_protection: false,
+  recordings_max_mb: 0,
 };
 
 const DEMO_SAMPLE: [Row["source"], string][] = [
@@ -701,10 +713,38 @@ function App() {
   const [cfg, setCfg] = useState<AppConfig>(EMPTY_CONFIG);
   const configLoadedRef = useRef(false);
   const dirtyConfigRef = useRef(false);
+  // 每次本地编辑或提交都递增，用来丢弃在途的旧状态响应。
+  const configRevRef = useRef(0);
+  const lastDaemonCfgRef = useRef("");
+  // 表单里的目标/芯片/RTT/SVD 等字段当前属于哪个工程。
+  const projectOwnerRef = useRef<string | null>(null);
 
   const patchCfg = (patch: Partial<AppConfig>) => {
     dirtyConfigRef.current = true;
+    configRevRef.current += 1;
     setCfg((prev) => ({ ...prev, ...patch }));
+  };
+
+  const acceptConfig = useCallback((st: DaemonStatus) => {
+    dirtyConfigRef.current = false;
+    configRevRef.current += 1;
+    lastDaemonCfgRef.current = JSON.stringify(st.config);
+    projectOwnerRef.current = st.config.project_path;
+    setCfg(st.config);
+  }, []);
+
+  /** 编译、烧录、连接都以守护进程里的配置为准，执行前先提交未保存的修改。 */
+  const commitConfig = async () => {
+    if (!dirtyConfigRef.current) return;
+    const rev = configRevRef.current;
+    const res = await api.saveConfig(cfg);
+    lastDaemonCfgRef.current = JSON.stringify(res.config);
+    if (configRevRef.current === rev) {
+      dirtyConfigRef.current = false;
+      configRevRef.current += 1;
+      projectOwnerRef.current = res.config.project_path;
+      setCfg(res.config);
+    }
   };
 
   const [projectInfo, setProjectInfo] = useState<KeilProjectInfo | null>(null);
@@ -717,6 +757,7 @@ function App() {
   const [svdFilter, setSvdFilter] = useState("");
   const [selectedPeriph, setSelectedPeriph] = useState("");
   const [svdRegisters, setSvdRegisters] = useState<DecodedRegisterValue[]>([]);
+  const [svdSkipped, setSvdSkipped] = useState<SkippedRegister[]>([]);
   const [svdLoadedFrom, setSvdLoadedFrom] = useState("");
 
   // Phase 3: Waveform telemetry + Disk replay
@@ -989,19 +1030,26 @@ function App() {
 
   const refreshStatus = useCallback(async (autoStart = true, refresh = false) => {
     try {
+      const rev = configRevRef.current;
       const st = await api.getStatus(autoStart, refresh);
       setDaemonStatus(st);
-      if (!configLoadedRef.current) {
-        configLoadedRef.current = true;
-        if (!dirtyConfigRef.current) {
-          const ports = st.environment.serial_ports ?? [];
-          const autoPort =
-            !st.config.uart_port && ports.length > 0
-              ? (ports.find((p) => p.port !== "COM1")?.port ?? ports[0].port)
-              : st.config.uart_port;
-          setCfg(autoPort !== st.config.uart_port ? { ...st.config, uart_port: autoPort } : st.config);
-        }
+      // 没有未保存修改时始终跟随守护进程：编译、AI 工具或其他窗口都可能改动配置。
+      const incoming = JSON.stringify(st.config);
+      if (
+        !dirtyConfigRef.current &&
+        configRevRef.current === rev &&
+        lastDaemonCfgRef.current !== incoming
+      ) {
+        lastDaemonCfgRef.current = incoming;
+        projectOwnerRef.current = st.config.project_path;
+        const ports = st.environment.serial_ports ?? [];
+        const autoPort =
+          !configLoadedRef.current && !st.config.uart_port && ports.length > 0
+            ? (ports.find((p) => p.port !== "COM1")?.port ?? ports[0].port)
+            : st.config.uart_port;
+        setCfg(autoPort !== st.config.uart_port ? { ...st.config, uart_port: autoPort } : st.config);
       }
+      configLoadedRef.current = true;
       return st;
     } catch (e) {
       if (refresh) {
@@ -1124,9 +1172,10 @@ function App() {
 
     const pollStatusLoop = async (initial: boolean) => {
       if (!alive) return;
-      await refreshStatus(initial, false);
+      const st = await refreshStatus(initial, false);
       if (alive) {
-        statusTimer = window.setTimeout(() => void pollStatusLoop(false), 1500);
+        // 编译/烧录期间加快刷新，进度才跟得上。
+        statusTimer = window.setTimeout(() => void pollStatusLoop(false), st?.job ? 350 : 1500);
       }
     };
 
@@ -1196,16 +1245,24 @@ function App() {
 
   const rttSplit = useMemo(() => {
     if (viewMode !== "split") return EMPTY_FILTER_RESULT;
-    return filterRows(rows, { ...commonFilter, sourceFilter: "RTT" });
+    return filterRows(rows, { ...commonFilter, sourceFilter: "RTT", includeSystem: true });
   }, [rows, commonFilter, viewMode]);
 
   const uartSplit = useMemo(() => {
     if (viewMode !== "split") return EMPTY_FILTER_RESULT;
-    return filterRows(rows, { ...commonFilter, sourceFilter: "UART" });
+    return filterRows(rows, { ...commonFilter, sourceFilter: "UART", includeSystem: true });
   }, [rows, commonFilter, viewMode]);
 
   // Find-in-context against unified visible rows
-  const activeSearchRows = viewMode === "split" ? rows : unifiedFiltered.rows;
+  const activeSearchRows = useMemo(() => {
+    if (viewMode !== "split") return unifiedFiltered.rows;
+    // 只在两栏实际可见的行里查找，否则会跳到被过滤掉的行。
+    const visible = new Set<number>();
+    for (const r of rttSplit.rows) visible.add(r.id);
+    for (const r of uartSplit.rows) visible.add(r.id);
+    return rows.filter((r) => visible.has(r.id));
+  }, [viewMode, unifiedFiltered.rows, rttSplit.rows, uartSplit.rows, rows]);
+  const filterError = unifiedFiltered.filterError || rttSplit.filterError;
   const findResult = useMemo(
     () => (findText.trim() ? findMatchIndices(activeSearchRows, findText, useRegex) : EMPTY_FIND),
     [activeSearchRows, findText, useRegex]
@@ -1281,10 +1338,10 @@ function App() {
   const handleConnect = () =>
     runAction("connect", async () => {
       setMode("live");
+      await commitConfig();
       const st = await api.connect(buildConnectParams());
-      dirtyConfigRef.current = false;
       setDaemonStatus(st);
-      setCfg(st.config);
+      acceptConfig(st);
       if (st.partial_warning) {
         setBannerMsg({ kind: "warn", text: st.partial_warning });
       } else {
@@ -1298,10 +1355,10 @@ function App() {
   const handleConnectJlink = () =>
     runAction("connectJlink", async () => {
       setMode("live");
+      await commitConfig();
       const st = await api.connectJlink(buildConnectParams());
-      dirtyConfigRef.current = false;
       setDaemonStatus(st);
-      setCfg(st.config);
+      acceptConfig(st);
       setBannerMsg({
         kind: "ok",
         text: `调试探针已连接 (${st.jlink.device ?? cfg.device ?? "Target"} · ${
@@ -1320,10 +1377,10 @@ function App() {
   const handleConnectUart = () =>
     runAction("connectUart", async () => {
       setMode("live");
+      await commitConfig();
       const st = await api.connectUart(buildConnectParams());
-      dirtyConfigRef.current = false;
       setDaemonStatus(st);
-      setCfg(st.config);
+      acceptConfig(st);
       setBannerMsg({
         kind: "ok",
         text: `串口 ${st.uart.port ?? cfg.uart_port ?? ""} 已打开 (${st.uart.baud} ${st.uart.framing})`,
@@ -1439,12 +1496,52 @@ function App() {
 
   const handleSaveConfig = () =>
     runAction("saveCfg", async () => {
-      const res = await api.saveConfig(cfg);
-      dirtyConfigRef.current = false;
-      setCfg(res.config);
-      setBannerMsg({ kind: "ok", text: `配置已保存至 ${res.path}` });
+      dirtyConfigRef.current = true;
+      await commitConfig();
+      setBannerMsg({ kind: "ok", text: `配置已保存至 ${daemonStatus?.config_path ?? "本机"}` });
       await refreshStatus(false, false);
     });
+
+  const applyProject = (path: string, targets: ProjectTargetChoice[], presets: string[] = []) => {
+    patchCfg(
+      projectPatch(
+        cfg,
+        projectOwnerRef.current,
+        path,
+        targets,
+        presets,
+        toolchainOverride === "custom"
+      )
+    );
+    if (normalizeProjectPath(projectOwnerRef.current) !== normalizeProjectPath(path)) {
+      setBuildResult(null);
+      setFlashResult(null);
+      setSvdPeriphs([]);
+      setSvdRegisters([]);
+      setSvdSkipped([]);
+      setSvdLoadedFrom("");
+    }
+    projectOwnerRef.current = path;
+  };
+
+  const flashBaseParams = () => ({
+    target_name: cfg.target_name || undefined,
+    device: cfg.device || undefined,
+    probe_backend: cfg.probe_backend || "auto",
+    probe_id: cfg.probe_serial || undefined,
+    serial_number:
+      cfg.probe_serial && /^\d+$/.test(cfg.probe_serial) ? Number(cfg.probe_serial) : undefined,
+    interface: cfg.interface,
+    speed_khz: Number(cfg.speed_khz) || 4000,
+    jlink_dir: cfg.jlink_dir || undefined,
+  });
+
+  const protectionSuffix = (res: FlashResult) =>
+    `${res.protection?.unlocked ? " · 已解除读保护" : ""}${
+      res.protection?.locked ? " · 已加读保护，请给目标重新上电" : ""
+    }`;
+
+  const fileNameOf = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
   const handleInspectProject = (overridePath?: string) =>
     runAction("inspect", async () => {
@@ -1459,16 +1556,7 @@ function App() {
       if ("project" in res && res.kind === "keil") {
         setProjectInfo(res.project);
         setUnifiedProject(res.unified ?? null);
-        const first = res.project.targets[0];
-        if (first) {
-          patchCfg({
-            project_path: res.project.project_path,
-            target_name: cfg.target_name || first.name,
-            device: cfg.device || first.device || null,
-            rtt_address: cfg.rtt_address || first.rtt_address || null,
-            svd_path: cfg.svd_path || first.svd_hint || null,
-          });
-        }
+        applyProject(res.project.project_path, res.project.targets);
         setInspectorTab("build");
         setBannerMsg({
           kind: "ok",
@@ -1477,15 +1565,7 @@ function App() {
       } else if ("unified" in res) {
         setProjectInfo(null);
         setUnifiedProject(res.unified);
-        const first = res.unified.targets[0];
-        if (first) {
-          patchCfg({
-            project_path: res.unified.project_path,
-            target_name: cfg.target_name || first.name,
-            device: cfg.device || first.device || null,
-            rtt_address: cfg.rtt_address || first.rtt_address || null,
-          });
-        }
+        applyProject(res.unified.project_path, res.unified.targets, res.unified.presets);
         setInspectorTab("build");
         setBannerMsg({
           kind: "ok",
@@ -1498,6 +1578,7 @@ function App() {
     runAction("build", async () => {
       setInspectorTab("build");
       setRightOpen(true);
+      await commitConfig();
       const res = await api.buildFirmware({
         project_path: cfg.project_path ?? undefined,
         toolchain: toolchainOverride === "auto" ? undefined : toolchainOverride,
@@ -1508,9 +1589,11 @@ function App() {
       setBuildResult(res);
       await refreshStatus(false, false);
       setBannerMsg({
-        kind: res.success ? "ok" : "err",
+        kind: res.success ? (res.artifact_note ? "warn" : "ok") : "err",
         text: res.success
-          ? `编译成功 [${res.toolchain ?? ""}] (${res.duration_ms}ms · 0 错误 / ${res.warnings} 警告)`
+          ? res.artifact_note
+            ? `编译成功，但 ${res.artifact_note}`
+            : `编译成功 [${res.toolchain ?? ""}] (${res.duration_ms}ms · 0 错误 / ${res.warnings} 警告)`
           : `编译失败 (${res.errors} 错误 / ${res.warnings} 警告)`,
       });
     });
@@ -1518,30 +1601,26 @@ function App() {
   const handleFlash = () =>
     runAction("flash", async () => {
       setMode("live");
-      const serialNum =
-        cfg.probe_serial && /^\d+$/.test(cfg.probe_serial)
-          ? Number(cfg.probe_serial)
-          : undefined;
+      await commitConfig();
+      // 独立固件优先；否则由后台取当前工程自己的产物。
       const res = await api.flashAndRun({
+        ...flashBaseParams(),
         firmware_path: cfg.custom_firmware_path || undefined,
         project_path: cfg.project_path || undefined,
-        target_name: cfg.target_name || undefined,
-        device: cfg.device || undefined,
-        probe_backend: cfg.probe_backend || "auto",
-        probe_id: cfg.probe_serial || undefined,
-        serial_number: serialNum,
-        interface: cfg.interface,
-        speed_khz: Number(cfg.speed_khz) || 4000,
-        jlink_dir: cfg.jlink_dir || undefined,
-        rtt_address: cfg.rtt_address || undefined,
       });
       setFlashResult(res);
       await refreshStatus(false, false);
       setBannerMsg({
-        kind: "ok",
-        text: `${res.skipped_identical ? "跳过相同固件已重启" : "烧录完成"} (${res.duration_ms}ms)${
+        kind: res.protection?.locked ? "warn" : "ok",
+        text: `${
+          res.skipped_identical
+            ? res.protection?.locked
+              ? "芯片内容一致"
+              : "芯片内容一致，仅复位"
+            : "烧录完成"
+        } ${fileNameOf(res.firmware_path)} (${res.duration_ms}ms)${
           res.rtt_attached ? " · RTT 已挂载" : ""
-        }`,
+        }${protectionSuffix(res)}`,
       });
     });
 
@@ -1549,6 +1628,7 @@ function App() {
     runAction("bf", async () => {
       setInspectorTab("build");
       setRightOpen(true);
+      await commitConfig();
       const b = await api.buildFirmware({
         project_path: cfg.project_path ?? undefined,
         toolchain: toolchainOverride === "auto" ? undefined : toolchainOverride,
@@ -1560,27 +1640,26 @@ function App() {
       if (!b.success) {
         throw new Error(`编译失败 (${b.errors} 错误)，已终止烧录`);
       }
-      const serialNum =
-        cfg.probe_serial && /^\d+$/.test(cfg.probe_serial)
-          ? Number(cfg.probe_serial)
-          : undefined;
+      if (!b.firmware_path) {
+        throw new Error(`编译成功，但未烧录：${b.artifact_note ?? "没有找到固件产物"}`);
+      }
       const f = await api.flashAndRun({
-        firmware_path: b.firmware_path || cfg.custom_firmware_path || undefined,
+        ...flashBaseParams(),
+        firmware_path: b.firmware_path,
         elf_path: b.axf_path || undefined,
         map_path: b.map_path || undefined,
-        device: b.device || cfg.device || undefined,
-        probe_backend: cfg.probe_backend || "auto",
-        probe_id: cfg.probe_serial || undefined,
-        serial_number: serialNum,
-        interface: cfg.interface,
-        speed_khz: Number(cfg.speed_khz) || 4000,
-        jlink_dir: cfg.jlink_dir || undefined,
+        project_path: b.project_path || undefined,
+        target_name: b.target_name || undefined,
+        device: cfg.device || b.device || undefined,
       });
       setFlashResult(f);
       await refreshStatus(false, false);
       setBannerMsg({
-        kind: "ok",
-        text: `编译 (${b.duration_ms}ms) + 烧录 (${f.bytes_written}B) 已就绪`,
+        kind: f.protection?.locked ? "warn" : "ok",
+        text:
+          (f.skipped_identical
+            ? `编译 (${b.duration_ms}ms) 完成，芯片内容一致`
+            : `编译 (${b.duration_ms}ms) + 烧录 (${f.bytes_written}B) 完成`) + protectionSuffix(f),
       });
     });
 
@@ -1717,12 +1796,11 @@ function App() {
   };
 
   const mcpJsonSnippet = useMemo(() => {
-    const exeHint = isDesktop() ? "trace-capture.exe" : "D:\\\\ProbeDock\\\\trace-capture.exe";
     return JSON.stringify(
       {
         mcpServers: {
           probedock: {
-            command: exeHint,
+            command: mcpCommandPath(daemonStatus?.exe_path),
             args: ["--mcp"],
           },
         },
@@ -1730,7 +1808,7 @@ function App() {
       null,
       2
     );
-  }, []);
+  }, [daemonStatus?.exe_path]);
 
   const jlinkDot = daemonStatus?.jlink.rtt_active
     ? "ok"
@@ -1752,8 +1830,10 @@ function App() {
     const curRts = daemonStatus?.uart.rts ?? cfg.uart_rts;
     const nextDtr = which === "dtr" ? !curDtr : curDtr;
     const nextRts = which === "rts" ? !curRts : curRts;
-    patchCfg({ uart_dtr: nextDtr, uart_rts: nextRts });
-    if (daemonStatus?.uart.connected) {
+    if (!daemonStatus?.uart.connected) {
+      patchCfg({ uart_dtr: nextDtr, uart_rts: nextRts });
+    } else {
+      setCfg((prev) => ({ ...prev, uart_dtr: nextDtr, uart_rts: nextRts }));
       await api.setUartLines(nextDtr, nextRts);
       await refreshStatus(false, false);
     }
@@ -1818,7 +1898,7 @@ function App() {
       resetLoopNotifiedRef.current = true;
       pushToast({
         kind: "err",
-        text: "⚠ 检测到 15s 内反复重启 >= 4 次（疑似看门狗 / HardFault）",
+        text: "⚠ 设备在 60 秒内反复自行重启（疑似看门狗 / HardFault）",
         actionLabel: "抓现场",
         onAction: () => void handleDiagnose(),
       });
@@ -1826,6 +1906,20 @@ function App() {
       resetLoopNotifiedRef.current = false;
     }
   }, [daemonStatus?.session.reset_loop_detected, pushToast]);
+
+  const writeError = daemonStatus?.session.write_error;
+  useEffect(() => {
+    if (writeError) {
+      pushToast({ kind: "err", text: `日志写入磁盘失败：${writeError}。当前日志只保留在内存中` });
+    }
+  }, [writeError, pushToast]);
+
+  const isProbeRs = daemonStatus?.active_backend === "probe_rs";
+  const effectiveResetMode: ResetMode = isProbeRs ? "normal" : resetMode;
+  const job = daemonStatus?.job;
+  const jobText = job
+    ? `${job.stage}${typeof job.percent === "number" ? ` ${job.percent}%` : ""}…`
+    : null;
 
   useEffect(() => {
     const el = toastPopoverRef.current;
@@ -2086,7 +2180,11 @@ function App() {
                   disabled={Boolean(busy)}
                   onClick={() => void handleFlash()}
                 >
-                  {busy === "flash" ? "烧录中…" : "烧录并运行"}
+                  {busy === "flash"
+                    ? (jobText ?? "烧录中…")
+                    : cfg.auto_lock_protection
+                      ? "烧录并加锁"
+                      : "烧录并运行"}
                 </button>
                 <button
                   type="button"
@@ -2095,7 +2193,11 @@ function App() {
                   disabled={Boolean(busy)}
                   onClick={() => void handleBuildAndFlash()}
                 >
-                  {busy === "bf" ? "执行闭环…" : "编译+烧录"}
+                  {busy === "bf"
+                    ? (jobText ?? "执行闭环…")
+                    : cfg.auto_lock_protection
+                      ? "编译+烧录+加锁"
+                      : "编译+烧录"}
                 </button>
               </div>
 
@@ -2104,13 +2206,14 @@ function App() {
               <div className="topbar-group" role="group" aria-label="内核控制与现场诊断">
                 <select
                   className="compact-select xs"
-                  aria-label="J-Link 复位方式"
-                  value={resetMode}
+                  aria-label="复位方式"
+                  title={isProbeRs ? "probe-rs 后端仅支持 Normal 复位" : undefined}
+                  value={effectiveResetMode}
                   onChange={(e) => setResetMode(e.target.value as ResetMode)}
                 >
                   <option value="normal">Normal 复位</option>
-                  <option value="core">Core 软复位</option>
-                  <option value="pin">NRST 引脚</option>
+                  <option value="core" disabled={isProbeRs}>Core 软复位</option>
+                  <option value="pin" disabled={isProbeRs}>NRST 引脚</option>
                 </select>
                 <button
                   type="button"
@@ -2118,7 +2221,7 @@ function App() {
                   disabled={Boolean(busy)}
                   onClick={() =>
                     void runAction("reset", async () => {
-                      await api.targetControl("reset", resetMode);
+                      await api.targetControl("reset", effectiveResetMode);
                     })
                   }
                 >
@@ -2618,8 +2721,7 @@ function App() {
                       patchCfg({
                         target_name: e.target.value,
                         device: chosen?.device || cfg.device,
-                        rtt_address: chosen?.rtt_address || cfg.rtt_address,
-                        svd_path: chosen?.svd_hint || cfg.svd_path,
+                        rtt_address: null,
                       });
                     }}
                   >
@@ -2646,7 +2748,7 @@ function App() {
                       patchCfg({
                         target_name: e.target.value,
                         device: chosen?.device || cfg.device,
-                        rtt_address: chosen?.rtt_address || cfg.rtt_address,
+                        rtt_address: null,
                       });
                     }}
                   >
@@ -2704,13 +2806,19 @@ function App() {
                 </div>
               </div>
 
+              {cfg.custom_firmware_path && cfg.project_path && toolchainOverride !== "custom" && (
+                <div className="hint-line warn">
+                  「烧录并运行」会使用上面的独立固件，而不是工程输出；清空后恢复使用工程输出。
+                </div>
+              )}
+
               <div className="field">
                 <label htmlFor="cfg-svd">CMSIS-SVD 描述文件</label>
                 <div className="input-row">
                   <input
                     id="cfg-svd"
                     className="text-input mono"
-                    placeholder="用于第二阶段寄存器读取"
+                    placeholder="留空则按芯片型号自动查找"
                     value={cfg.svd_path ?? ""}
                     onChange={(e) => patchCfg({ svd_path: e.target.value || null })}
                   />
@@ -2724,6 +2832,102 @@ function App() {
                     </button>
                   )}
                 </div>
+              </div>
+            </section>
+
+            <section className="drawer-card">
+              <div className="card-head">
+                <span className="card-title">烧录读保护 (STM32 / GD32)</span>
+                <button type="button" className="btn xs" onClick={() => void handleSaveConfig()}>
+                  保存
+                </button>
+              </div>
+              <label className="input-row" htmlFor="cfg-auto-unlock">
+                <input
+                  id="cfg-auto-unlock"
+                  type="checkbox"
+                  checked={Boolean(cfg.auto_unlock_protection)}
+                  onChange={(e) => patchCfg({ auto_unlock_protection: e.target.checked })}
+                />
+                <span>烧录前自动解除读保护</span>
+              </label>
+              <div className="hint-line">
+                仅在芯片已加读保护时执行，会<b>擦除整片 Flash</b>（含保存的参数和校准数据）。关闭时遇到受保护的芯片会报错停止。
+              </div>
+              <label className="input-row" htmlFor="cfg-auto-lock">
+                <input
+                  id="cfg-auto-lock"
+                  type="checkbox"
+                  checked={Boolean(cfg.auto_lock_protection)}
+                  onChange={(e) => patchCfg({ auto_lock_protection: e.target.checked })}
+                />
+                <span>烧录后自动加读保护 (RDP Level 1)</span>
+              </label>
+              <div className="hint-line">
+                用于出厂烧录：校验通过后加锁并断开调试器，目标需重新上电才能运行，之后 RTT 与在线调试不可用。日常调试请关闭。
+              </div>
+              <div className="hint-line">
+                支持 STM32 F0/F1/F2/F3/F4/F7、G0/G4、C0、L0/L1/L4/L5、U0/U3/U5、H7、WL，以及 GD32
+                F10x/F1x0/F20x/F30x/F3x0/F403/F4xx、E10x/E23x/E50x、C10x、L233；不会写入不可逆的 Level 2。
+              </div>
+              <div className="hint-line">GD32 芯片请选择 GD32 型号，用 STM32 型号代替可能会被拒绝。
+              </div>
+            </section>
+
+            <section className="drawer-card">
+              <div className="card-head">
+                <span className="card-title">目标保护与录制</span>
+                <button type="button" className="btn xs" onClick={() => void handleSaveConfig()}>
+                  保存
+                </button>
+              </div>
+              <label className="input-row" htmlFor="cfg-no-halt">
+                <input
+                  id="cfg-no-halt"
+                  type="checkbox"
+                  checked={Boolean(cfg.no_auto_halt)}
+                  onChange={(e) => patchCfg({ no_auto_halt: e.target.checked })}
+                />
+                <span>实时目标保护（不自动暂停 CPU）</span>
+              </label>
+              <div className="hint-line">
+                电机、电源类设备建议开启：断言超时和快照不再自动暂停 CPU，仍可手动执行 Fault 诊断。
+              </div>
+              <div className="field">
+                <label htmlFor="cfg-banner">启动横幅正则</label>
+                <input
+                  id="cfg-banner"
+                  className="text-input mono"
+                  placeholder="留空使用内置规则（Booting / reset reason…）"
+                  value={cfg.boot_banner_regex ?? ""}
+                  onChange={(e) => patchCfg({ boot_banner_regex: e.target.value || null })}
+                />
+                <div className="hint-line">固件启动时必定打印的一行，用于识别设备自行重启。</div>
+              </div>
+              <div className="field">
+                <label htmlFor="cfg-rec-max">录制目录上限 (MB)</label>
+                <input
+                  id="cfg-rec-max"
+                  className="text-input mono"
+                  type="number"
+                  min={0}
+                  value={cfg.recordings_max_mb ?? 0}
+                  onChange={(e) =>
+                    patchCfg({ recordings_max_mb: Math.max(0, Math.floor(Number(e.target.value) || 0)) })
+                  }
+                />
+                <div className="hint-line">0 表示不自动删除；超过上限时删除最旧的录制文件。</div>
+              </div>
+              <div className="field">
+                <label htmlFor="cfg-power-cmd">外部电源脚本</label>
+                <input
+                  id="cfg-power-cmd"
+                  className="text-input mono"
+                  placeholder="例如: python power.py {action}"
+                  value={cfg.power_cycle_cmd ?? ""}
+                  onChange={(e) => patchCfg({ power_cycle_cmd: e.target.value || null })}
+                />
+                <div className="hint-line">{"{action} 会替换为 on / off / cycle；填写后替代 J-Link 5V 供电。"}</div>
               </div>
             </section>
 
@@ -3079,9 +3283,9 @@ function App() {
             />
           )}
 
-          {(unifiedFiltered.filterError || findResult.error) && (
+          {(filterError || findResult.error) && (
             <div className="inline-err-bar">
-              {unifiedFiltered.filterError || `查找正则无效：${findResult.error}`}
+              {filterError || `查找正则无效：${findResult.error}`}
             </div>
           )}
 
@@ -3472,6 +3676,9 @@ function App() {
                 <div className="hint-line">
                   {buildResult.errors} 错误 · {buildResult.warnings} 警告 · {buildResult.device}
                 </div>
+                {buildResult.artifact_note && (
+                  <div className="hint-line warn">{buildResult.artifact_note}</div>
+                )}
                 {buildResult.rtt_address && (
                   <div className="hint-line ok mono">
                     _SEGGER_RTT = {buildResult.rtt_address}
@@ -3565,9 +3772,21 @@ function App() {
                   <span className="hint-line mono">{flashResult.duration_ms}ms</span>
                 </div>
                 <div className="hint-line mono">
-                  写入：{flashResult.skipped_identical ? "0 B (SHA-256 相同已跳过擦写)" : `${flashResult.bytes_written} Bytes`}
+                  写入：{flashResult.skipped_identical ? "0 B (回读校验一致，已跳过擦写)" : `${flashResult.bytes_written} Bytes`}
                 </div>
                 <div className="hint-line mono">固件：{flashResult.firmware_path}</div>
+                {flashResult.protection && (
+                  <div className="hint-line">
+                    读保护：
+                    {[
+                      flashResult.protection.unlocked && "烧录前已解除（全片擦除）",
+                      flashResult.protection.locked && "烧录后已加锁 (Level 1)",
+                    ]
+                      .filter(Boolean)
+                      .join("，")}
+                    {flashResult.protection.note ? `。${flashResult.protection.note}` : ""}
+                  </div>
+                )}
                 <div className="hint-line mono">
                   RTT：{flashResult.rtt_attached ? "已挂载" : "未发现"}
                   {flashResult.rtt_address ? ` @ ${flashResult.rtt_address}` : ""}
@@ -3643,6 +3862,7 @@ function App() {
                         );
                         setSelectedPeriph(res.peripheral);
                         setSvdRegisters(res.registers);
+                        setSvdSkipped(res.skipped ?? []);
                       })
                     }
                   >
@@ -3651,6 +3871,17 @@ function App() {
                 </div>
               )}
             </div>
+
+            {svdSkipped.length > 0 && (
+              <div className="drawer-card">
+                <span className="card-title">未读取的寄存器</span>
+                {svdSkipped.map((reg) => (
+                  <div key={reg.name} className="hint-line mono">
+                    {reg.name} ({reg.address})：{reg.reason}
+                  </div>
+                ))}
+              </div>
+            )}
 
             {svdRegisters.map((reg) => (
               <div key={reg.name} className="drawer-card">

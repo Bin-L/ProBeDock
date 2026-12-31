@@ -2,16 +2,22 @@ pub mod build;
 pub mod config;
 pub mod discover;
 pub mod elf;
+pub mod firmware;
 mod http_auth;
 pub mod input;
 pub mod jlink;
 pub mod keil;
 pub mod mcp;
 pub mod probe;
+pub mod progress;
+pub mod protection;
 pub mod svd;
 
-use build::{build_project, inspect_project, BuildRequest as MultiBuildRequest};
-use config::{default_config_path, default_recordings_dir, load_config, save_config, AppConfig};
+use build::{
+    build_project, detect_project_kind, inspect_project, shell_command,
+    BuildRequest as MultiBuildRequest,
+};
+use config::{default_config_path, default_recordings_dir, load_config, save_config, AppConfig, LastBuild};
 use discover::{discover_environment, list_serial_ports, EnvironmentSummary};
 use elf::{
     compute_footprint, find_symbol, inspect_elf, list_symbols, resolve_rtt_address,
@@ -31,21 +37,31 @@ use probe::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use svd::{decode_register_value, discover_svd_file, SvdIndex};
+use svd::{bulk_read_hazard, decode_register_value, discover_svd_file, SvdIndex};
 
 pub const PORT: u16 = 37651;
 const RETAIN: usize = 4000;
 const DEFAULT_BATCH: usize = 256;
 const MAX_BATCH: usize = 1000;
+/// 每隔多少行记录一次磁盘偏移，翻页时直接 seek，避免从头扫描整个 JSONL。
+const DISK_INDEX_STRIDE: u64 = 256;
+const RESET_LOOP_WINDOW_MS: u64 = 60_000;
+/// 首次启动之外，窗口期内再自行重启这么多次即判定为重启循环（合计 4 次启动）。
+const RESET_LOOP_THRESHOLD: usize = 3;
+const SVD_BULK_LIMIT: usize = 48;
+const NO_AUTO_HALT_NOTE: &str =
+    "已开启实时目标保护，未自动暂停 CPU 抓取现场；确认安全后可显式调用 diagnose_target";
+const EPOCH_SETTLE: Duration = Duration::from_millis(500);
+const RECORDINGS_HINT_BYTES: u64 = 2 << 30;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -129,6 +145,7 @@ pub struct LogQuery {
 #[serde(default)]
 pub struct ExpectRequest {
     pub after: Option<u64>,
+    pub session: Option<String>,
     pub pattern: Option<String>,
     pub patterns: Option<Vec<String>>,
     pub fail_patterns: Option<Vec<String>>,
@@ -140,12 +157,31 @@ pub struct ExpectRequest {
 }
 
 pub fn normalize_log_template(text: &str) -> String {
-    let hex_re = Regex::new(r"0x[0-9a-fA-F]+").unwrap();
-    let float_re = Regex::new(r"(^|[^A-Za-z_])-?\d+\.\d+").unwrap();
-    let int_re = Regex::new(r"(^|[^A-Za-z_])-?\d+").unwrap();
+    static RES: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [hex_re, float_re, int_re] = RES.get_or_init(|| {
+        [
+            Regex::new(r"0x[0-9a-fA-F]+").unwrap(),
+            Regex::new(r"(^|[^A-Za-z_])-?\d+\.\d+").unwrap(),
+            Regex::new(r"(^|[^A-Za-z_])-?\d+").unwrap(),
+        ]
+    });
     let step1 = hex_re.replace_all(text.trim(), "<HEX>");
     let step2 = float_re.replace_all(&step1, "${1}<NUM>");
     int_re.replace_all(&step2, "${1}<NUM>").into_owned()
+}
+
+/// 常见启动横幅：Zephyr / ESP / U-Boot / 自研固件的 “Booting…”、“reset reason…” 等。
+fn default_boot_banner() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\bboot(ing|ed)\b|\bbootloader\b.*(v?\d|start)|\bu-boot\s+\d",
+            r"|\breset\s*(cause|reason|source)\b|^\s*rst:0x|^ets [a-z]{3} ",
+            r"|\bsystem\s+(start(ed|ing|up)?|boot)\b|\bpower[- ]?on reset\b",
+            r"|系统启动|上电启动|开机|复位(原因|源)"
+        ))
+        .unwrap()
+    })
 }
 
 pub fn is_crash_or_assert_line(text: &str) -> bool {
@@ -169,9 +205,110 @@ struct SessionInner {
     epoch: u64,
     next_id: u64,
     unflushed: usize,
-    recent_resets: VecDeque<u64>,
+    /// 上位机最近一次动作（发送、复位、烧录、打标记）之前的最后一行，作为断言的默认起点。
+    action_anchor: u64,
+    boot_banner: Option<Regex>,
+    /// 本轮（上次上位机复位之后）已出现过的启动横幅模板；首次出现属于正常启动。
+    boot_banners_seen: HashSet<String>,
+    device_resets: VecDeque<(u64, String)>,
+    device_reset_count: u64,
+    last_device_reset_ms: u64,
     reset_loop_alerted: bool,
+    /// (行 id, 该行在 JSONL 中的起始偏移)，按 id 递增。
+    disk_index: Vec<(u64, u64)>,
+    disk_pos: u64,
+    write_error: Option<String>,
     rows: VecDeque<Row>,
+}
+
+impl SessionInner {
+    fn new(id: String, label: String, out_dir: PathBuf, path: PathBuf) -> Self {
+        Self {
+            id,
+            label,
+            out_dir,
+            path,
+            epoch: 1,
+            next_id: 1,
+            unflushed: 0,
+            action_anchor: 0,
+            boot_banner: None,
+            boot_banners_seen: HashSet::new(),
+            device_resets: VecDeque::new(),
+            device_reset_count: 0,
+            last_device_reset_ms: 0,
+            reset_loop_alerted: false,
+            disk_index: Vec::new(),
+            disk_pos: 0,
+            write_error: None,
+            rows: VecDeque::new(),
+        }
+    }
+
+    /// 第一条 id > cursor 的行必然位于该偏移之后。
+    fn seek_offset(&self, cursor: u64) -> u64 {
+        let i = self.disk_index.partition_point(|(id, _)| *id <= cursor + 1);
+        i.checked_sub(1).map_or(0, |i| self.disk_index[i].1)
+    }
+
+    /// 上位机主动复位/烧录：开始新一轮，之前累计的设备自复位不再有效。
+    fn begin_host_reset(&mut self) {
+        self.epoch += 1;
+        self.action_anchor = self.next_id - 1;
+        self.boot_banners_seen.clear();
+        self.device_resets.clear();
+        self.reset_loop_alerted = false;
+    }
+
+    /// 记录一次设备自行重启，返回需要写入日志的提示。
+    fn note_device_reset(&mut self, signal: String, now: u64) -> Option<String> {
+        self.device_resets.push_back((now, signal.clone()));
+        while self
+            .device_resets
+            .front()
+            .is_some_and(|(ts, _)| now.saturating_sub(*ts) > RESET_LOOP_WINDOW_MS)
+        {
+            self.device_resets.pop_front();
+        }
+        // 同一次重启可能打印多行横幅，也可能同时被内核标志捕获，2 秒内只算一次。
+        let is_new = now.saturating_sub(self.last_device_reset_ms) > 2_000;
+        if is_new {
+            self.device_reset_count += 1;
+        }
+        self.last_device_reset_ms = now;
+
+        let hits = self.device_resets.iter().filter(|(_, s)| *s == signal).count();
+        if hits >= RESET_LOOP_THRESHOLD && !self.reset_loop_alerted {
+            self.reset_loop_alerted = true;
+            return Some(format!(
+                "⚠ 检测到设备在 {} 秒内自行重启 >= {} 次（疑似看门狗 / HardFault 重启循环）",
+                RESET_LOOP_WINDOW_MS / 1000,
+                RESET_LOOP_THRESHOLD
+            ));
+        }
+        is_new.then(|| {
+            format!(
+                "⚠ 设备自行重启（非上位机触发），本次会话累计 {} 次",
+                self.device_reset_count
+            )
+        })
+    }
+}
+
+fn disk_rows(path: &Path, offset: u64) -> impl Iterator<Item = Row> {
+    let reader = File::open(path).ok().and_then(|mut f| {
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        Some(BufReader::with_capacity(64 * 1024, f))
+    });
+    reader
+        .into_iter()
+        .flat_map(|r| r.lines().map_while(Result::ok))
+        .filter_map(|line| serde_json::from_str::<Row>(&line).ok())
+}
+
+/// 上位机自己发出的内容不能算作设备的响应，除非明确要求匹配 SYS 流。
+fn is_own_tx(row: &Row, source: Option<&str>) -> bool {
+    row.direction.as_deref() == Some("tx") && !source.is_some_and(|s| s.eq_ignore_ascii_case("SYS"))
 }
 
 pub struct SessionStore {
@@ -199,18 +336,7 @@ impl SessionStore {
             .create_new(true)
             .open(&path)?;
         Ok(Self {
-            inner: Mutex::new(SessionInner {
-                id,
-                label: label.to_owned(),
-                out_dir,
-                path,
-                epoch: 1,
-                next_id: 1,
-                unflushed: 0,
-                recent_resets: VecDeque::new(),
-                reset_loop_alerted: false,
-                rows: VecDeque::new(),
-            }),
+            inner: Mutex::new(SessionInner::new(id, label.to_owned(), out_dir, path)),
             writer: Mutex::new(BufWriter::with_capacity(16 * 1024, file)),
             notify: Condvar::new(),
         })
@@ -239,103 +365,218 @@ impl SessionStore {
     ) -> Row {
         let clean = strip_ansi(&raw_text);
         let raw = (clean != raw_text).then_some(raw_text);
-
-        let (row, trigger_reset_loop_warn) = {
+        let (row, alerts) = {
             let mut st = self.inner.lock().unwrap();
-            let now = now_ms();
-            let mut trigger_loop = false;
             if bump_epoch {
-                st.epoch += 1;
-                st.recent_resets.push_back(now);
-                while let Some(&front) = st.recent_resets.front() {
-                    if now.saturating_sub(front) > 15_000 {
-                        st.recent_resets.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                if st.recent_resets.len() >= 4 && !st.reset_loop_alerted {
-                    st.reset_loop_alerted = true;
-                    trigger_loop = true;
-                } else if st.recent_resets.len() <= 2 {
-                    st.reset_loop_alerted = false;
-                }
+                st.begin_host_reset();
             }
-            let row = Row {
-                id: st.next_id,
-                ts: now,
-                epoch: st.epoch,
-                source,
-                direction,
-                channel,
-                channel_name,
-                text: clean,
-                raw,
+            let reset_alert = if direction.as_deref() == Some("rx") {
+                Self::detect_boot_banner(&mut st, &source, &clean)
+            } else {
+                None
             };
-            st.next_id += 1;
-            if st.rows.len() == RETAIN {
-                st.rows.pop_front();
-            }
-            st.rows.push_back(row.clone());
-
-            if let Ok(mut bytes) = serde_json::to_vec(&row) {
-                bytes.push(b'\n');
-                let mut w = self.writer.lock().unwrap();
-                let _ = w.write_all(&bytes);
-                st.unflushed += 1;
-                if bump_epoch || row.source == "SYS" || st.unflushed >= 32 {
-                    let _ = w.flush();
-                    st.unflushed = 0;
-                }
-            }
-            (row, trigger_loop)
+            let flush = bump_epoch || source == "SYS";
+            let (row, io_alert) =
+                self.append(&mut st, source, direction, channel, channel_name, clean, raw, flush);
+            (row, [reset_alert, io_alert])
         };
-        if trigger_reset_loop_warn {
-            let _ = self.push_internal_alert(
-                "⚠ 检测到设备在 15 秒内连续重启 >= 4 次（疑似 Watchdog/Fault 重启循环）".into(),
-            );
+        for text in alerts.into_iter().flatten() {
+            self.push_internal_alert(text);
         }
         self.notify.notify_all();
         row
     }
 
+    fn detect_boot_banner(st: &mut SessionInner, source: &str, text: &str) -> Option<String> {
+        let hit = match st.boot_banner.as_ref() {
+            Some(re) => re.is_match(text),
+            None => default_boot_banner().is_match(text),
+        };
+        if !hit {
+            return None;
+        }
+        let key = format!("{source}|{}", normalize_log_template(text));
+        if st.boot_banners_seen.insert(key.clone()) {
+            return None;
+        }
+        st.note_device_reset(key, now_ms())
+    }
+
+    /// 调试后端读到内核复位标志（DHCSR.S_RESET_ST）且不是上位机触发时调用。
+    pub fn note_core_reset(&self) {
+        let alert = {
+            let mut st = self.inner.lock().unwrap();
+            st.note_device_reset("core".into(), now_ms())
+        };
+        if let Some(text) = alert {
+            self.push_internal_alert(text);
+        }
+    }
+
+    pub fn set_boot_banner(&self, pattern: Option<&str>) -> Result<(), String> {
+        let re = match pattern.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => Some(Regex::new(p).map_err(|e| format!("启动横幅正则无效：{e}"))?),
+            None => None,
+        };
+        let mut st = self.inner.lock().unwrap();
+        st.boot_banner = re;
+        st.boot_banners_seen.clear();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append(
+        &self,
+        st: &mut SessionInner,
+        source: String,
+        direction: Option<String>,
+        channel: Option<u32>,
+        channel_name: Option<String>,
+        text: String,
+        raw: Option<String>,
+        flush: bool,
+    ) -> (Row, Option<String>) {
+        let row = Row {
+            id: st.next_id,
+            ts: now_ms(),
+            epoch: st.epoch,
+            source,
+            direction,
+            channel,
+            channel_name,
+            text,
+            raw,
+        };
+        st.next_id += 1;
+        if st.rows.len() == RETAIN {
+            st.rows.pop_front();
+        }
+        st.rows.push_back(row.clone());
+
+        let mut alert = None;
+        if let Ok(mut bytes) = serde_json::to_vec(&row) {
+            bytes.push(b'\n');
+            // 出过写盘错误后文件偏移不再可信，保留已有索引但不再追加。
+            if st.write_error.is_none() && (row.id - 1) % DISK_INDEX_STRIDE == 0 {
+                st.disk_index.push((row.id, st.disk_pos));
+            }
+            st.disk_pos += bytes.len() as u64;
+            st.unflushed += 1;
+            let mut w = self.writer.lock().unwrap();
+            let mut res = w.write_all(&bytes);
+            if res.is_ok() && (flush || st.unflushed >= 32) {
+                res = w.flush();
+                st.unflushed = 0;
+            }
+            alert = Self::track_write_result(st, res);
+        }
+        (row, alert)
+    }
+
+    fn track_write_result(st: &mut SessionInner, res: io::Result<()>) -> Option<String> {
+        match res {
+            Err(e) if st.write_error.is_none() => {
+                st.write_error = Some(e.to_string());
+                Some(format!(
+                    "⚠ 日志写入磁盘失败：{e}。后续日志只保留在内存（最近 {RETAIN} 行），请检查磁盘空间：{}",
+                    st.path.display()
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn push_internal_alert(&self, text: String) -> Row {
         let row = {
             let mut st = self.inner.lock().unwrap();
-            let row = Row {
-                id: st.next_id,
-                ts: now_ms(),
-                epoch: st.epoch,
-                source: "SYS".into(),
-                direction: None,
-                channel: None,
-                channel_name: None,
-                text,
-                raw: None,
-            };
-            st.next_id += 1;
-            if st.rows.len() == RETAIN {
-                st.rows.pop_front();
-            }
-            st.rows.push_back(row.clone());
-            if let Ok(mut bytes) = serde_json::to_vec(&row) {
-                bytes.push(b'\n');
-                let mut w = self.writer.lock().unwrap();
-                let _ = w.write_all(&bytes);
-                let _ = w.flush();
-                st.unflushed = 0;
-            }
-            row
+            self.append(&mut st, "SYS".into(), None, None, None, text, None, true).0
         };
         self.notify.notify_all();
         row
     }
 
-    fn flush_writer(&self) {
+    /// 把缓冲区写到磁盘；没有新内容时不产生 IO。由后台线程每秒调用一次。
+    pub fn flush_writer(&self) {
+        let alert = {
+            let mut st = self.inner.lock().unwrap();
+            if st.unflushed == 0 {
+                return;
+            }
+            let res = self.writer.lock().unwrap().flush();
+            st.unflushed = 0;
+            Self::track_write_result(&mut st, res)
+        };
+        if let Some(text) = alert {
+            self.push_internal_alert(text);
+        }
+    }
+
+    /// 记录「上位机动作」发生点。断言默认只看此后的日志，避免命中上一轮的旧输出。
+    pub fn mark_action(&self) {
         let mut st = self.inner.lock().unwrap();
-        let mut w = self.writer.lock().unwrap();
-        let _ = w.flush();
-        st.unflushed = 0;
+        st.action_anchor = st.next_id - 1;
+    }
+
+    pub fn resolve_after(&self, after: Option<u64>, session: Option<&str>) -> u64 {
+        let st = self.inner.lock().unwrap();
+        if session.is_some_and(|s| s != st.id) {
+            return 0;
+        }
+        after.unwrap_or(st.action_anchor)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.inner.lock().unwrap().epoch
+    }
+
+    /// 复位/烧录的 Epoch 事件经由通道异步入库，返回前等它落定，
+    /// 否则紧跟着的断言可能仍以旧固件的日志为起点。
+    pub fn wait_epoch_after(&self, previous: u64, timeout: Duration) {
+        let st = self.inner.lock().unwrap();
+        let _ = self
+            .notify
+            .wait_timeout_while(st, timeout, |st| st.epoch <= previous);
+    }
+
+    /// 录制目录超过上限时从最旧的开始删除，绝不触碰当前录制。返回写入日志的说明。
+    pub fn enforce_recordings_limit(&self, max_mb: u64) -> Option<String> {
+        let (dir, active) = {
+            let st = self.inner.lock().unwrap();
+            (st.out_dir.clone(), st.path.clone())
+        };
+        let mut files: Vec<(SystemTime, u64, PathBuf)> = fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl")))
+            .filter_map(|p| {
+                let meta = p.metadata().ok()?;
+                Some((meta.modified().ok()?, meta.len(), p))
+            })
+            .collect();
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        if max_mb == 0 {
+            return (total > RECORDINGS_HINT_BYTES).then(|| {
+                format!(
+                    "录制目录已占用 {:.1} GB（{}），可在配置中设置 recordings_max_mb 自动清理最旧的录制",
+                    total as f64 / f64::from(1 << 30),
+                    dir.display()
+                )
+            });
+        }
+        let limit = max_mb.saturating_mul(1 << 20);
+        files.sort_by_key(|f| f.0);
+        let mut removed = 0usize;
+        for (_, size, path) in files {
+            if total <= limit {
+                break;
+            }
+            if path != active && fs::remove_file(&path).is_ok() {
+                total -= size;
+                removed += 1;
+            }
+        }
+        (removed > 0).then(|| format!("录制目录超过 {max_mb} MB 上限，已删除最旧的 {removed} 个录制文件"))
     }
 
     pub fn set_label(&self, label: &str) {
@@ -356,16 +597,12 @@ impl SessionStore {
                 let mut w = self.writer.lock().unwrap();
                 let _ = w.flush();
                 *w = BufWriter::with_capacity(16 * 1024, file);
-                st.id = id;
-                st.path = path;
-                st.epoch = 1;
-                st.next_id = 1;
-                st.unflushed = 0;
-                st.recent_resets.clear();
-                st.reset_loop_alerted = false;
-                st.rows.clear();
+                let banner = st.boot_banner.take();
+                *st = SessionInner::new(id, st.label.clone(), st.out_dir.clone(), path);
+                st.boot_banner = banner;
             } else {
                 st.epoch += 1;
+                st.action_anchor = st.next_id - 1;
             }
             (st.id.clone(), st.epoch, st.path.display().to_string())
         };
@@ -395,13 +632,16 @@ impl SessionStore {
             "first": first,
             "last": last,
             "in_memory": st.rows.len(),
-            "reset_loop_detected": st.reset_loop_alerted,
+            "reset_loop_detected": st.reset_loop_alerted
+                && now_ms().saturating_sub(st.last_device_reset_ms) <= RESET_LOOP_WINDOW_MS,
+            "device_reset_count": st.device_reset_count,
+            "write_error": st.write_error,
         })
     }
 
     pub fn query_page(&self, q: &LogQuery) -> Value {
         let tail_count = q.tail.map(|t| t.clamp(1, MAX_BATCH));
-        let (session_id, label, path, epoch, first_mem, last, cursor, limit, needs_disk, fast_mem) = {
+        let (session_id, label, path, epoch, first_mem, last, cursor, limit, needs_disk, disk_offset, fast_mem) = {
             let st = self.inner.lock().unwrap();
             let first_mem = st.rows.front().map_or(1, |r| r.id);
             let last = st.rows.back().map_or(0, |r| r.id);
@@ -464,6 +704,7 @@ impl SessionStore {
                 cursor,
                 limit,
                 needs_disk,
+                st.seek_offset(cursor),
                 fast_mem,
             )
         };
@@ -522,19 +763,15 @@ impl SessionStore {
         self.flush_writer();
         let mut matched = Vec::new();
         let mut bytes = 0usize;
-        if let Ok(f) = File::open(&path) {
-            for line in BufReader::new(f).lines().map_while(Result::ok) {
-                if let Ok(mut row) = serde_json::from_str::<Row>(&line) {
-                    if Self::row_matches_query(&row, cursor, q) {
-                        if !q.include_raw || q.compact {
-                            row.raw = None;
-                        }
-                        bytes += row.text.len();
-                        matched.push(row);
-                        if matched.len() >= limit || bytes >= 512 * 1024 {
-                            break;
-                        }
-                    }
+        for mut row in disk_rows(&path, disk_offset) {
+            if Self::row_matches_query(&row, cursor, q) {
+                if !q.include_raw || q.compact {
+                    row.raw = None;
+                }
+                bytes += row.text.len();
+                matched.push(row);
+                if matched.len() >= limit || bytes >= 512 * 1024 {
+                    break;
                 }
             }
         }
@@ -745,7 +982,7 @@ impl SessionStore {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 120_000));
 
         let row_matches = |r: &Row, min_id: u64| -> bool {
-            if r.id <= min_id {
+            if r.id <= min_id || is_own_tx(r, source) {
                 return false;
             }
             if let Some(ep) = epoch {
@@ -770,7 +1007,7 @@ impl SessionStore {
             let first_mem = st.rows.front().map_or(1, |r| r.id);
             let scan_from = if after > last { 0 } else { after };
             let snap = if scan_from + 1 < first_mem && st.path.is_file() {
-                Some((st.id.clone(), st.epoch, st.path.clone(), first_mem, last))
+                Some((st.id.clone(), st.epoch, st.path.clone(), first_mem, last, st.seek_offset(scan_from)))
             } else {
                 None
             };
@@ -778,34 +1015,27 @@ impl SessionStore {
         };
 
         let mut scan_from = initial_scan_from;
-        if let Some((session_id, cur_epoch, path, first_mem, last_snap)) = disk_snapshot {
+        if let Some((session_id, cur_epoch, path, first_mem, last_snap, offset)) = disk_snapshot {
             self.flush_writer();
-            if let Ok(f) = File::open(&path) {
-                let mut recent: VecDeque<Row> = VecDeque::with_capacity(30);
-                for line in BufReader::new(f).lines().map_while(Result::ok) {
-                    if let Ok(row) = serde_json::from_str::<Row>(&line) {
-                        if row.id <= scan_from {
-                            continue;
-                        }
-                        if row.id >= first_mem {
-                            break;
-                        }
-                        if recent.len() == 30 {
-                            recent.pop_front();
-                        }
-                        recent.push_back(row.clone());
-                        if row_matches(&row, scan_from) {
-                            return Ok(json!({
-                                "matched": true,
-                                "from_disk": true,
-                                "session": session_id,
-                                "epoch": cur_epoch,
-                                "matched_row": row,
-                                "recent_rows": recent.into_iter().collect::<Vec<_>>(),
-                                "last": last_snap,
-                            }));
-                        }
-                    }
+            let mut recent: VecDeque<Row> = VecDeque::with_capacity(30);
+            for row in disk_rows(&path, offset).skip_while(|r| r.id <= scan_from) {
+                if row.id >= first_mem {
+                    break;
+                }
+                if recent.len() == 30 {
+                    recent.pop_front();
+                }
+                recent.push_back(row.clone());
+                if row_matches(&row, scan_from) {
+                    return Ok(json!({
+                        "matched": true,
+                        "from_disk": true,
+                        "session": session_id,
+                        "epoch": cur_epoch,
+                        "matched_row": row,
+                        "recent_rows": recent,
+                        "last": last_snap,
+                    }));
                 }
             }
             scan_from = scan_from.max(first_mem.saturating_sub(1));
@@ -898,7 +1128,7 @@ impl SessionStore {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 120_000));
 
         let scope_ok = |r: &Row, min_id: u64| -> bool {
-            if r.id <= min_id {
+            if r.id <= min_id || is_own_tx(r, source) {
                 return false;
             }
             if let Some(ep) = epoch {
@@ -923,7 +1153,7 @@ impl SessionStore {
             let first_mem = st.rows.front().map_or(1, |r| r.id);
             let scan_from = if after > last { 0 } else { after };
             let snap = if scan_from + 1 < first_mem && st.path.is_file() {
-                Some((st.id.clone(), st.epoch, st.path.clone(), first_mem, last))
+                Some((st.id.clone(), st.epoch, st.path.clone(), first_mem, last, st.seek_offset(scan_from)))
             } else {
                 None
             };
@@ -931,56 +1161,52 @@ impl SessionStore {
         };
 
         let mut scan_from = initial_scan_from;
-        if let Some((session_id, cur_epoch, path, first_mem, last_snap)) = disk_snapshot {
+        if let Some((session_id, cur_epoch, path, first_mem, last_snap, offset)) = disk_snapshot {
             self.flush_writer();
-            if let Ok(f) = File::open(&path) {
-                let mut recent: VecDeque<Row> = VecDeque::with_capacity(30);
-                for line in BufReader::new(f).lines().map_while(Result::ok) {
-                    if let Ok(row) = serde_json::from_str::<Row>(&line) {
-                        if row.id >= first_mem {
-                            break;
-                        }
-                        if !scope_ok(&row, scan_from) {
-                            continue;
-                        }
-                        if recent.len() == 30 {
-                            recent.pop_front();
-                        }
-                        recent.push_back(row.clone());
-                        if let Some((fp, _)) = fail_pats.iter().find(|(_, p)| p.is_match(&row.text)) {
-                            return Ok(json!({
-                                "matched": false,
-                                "failed": true,
-                                "fail_pattern": fp,
-                                "failed_row": row,
-                                "matched_steps": matched_steps,
-                                "from_disk": true,
-                                "session": session_id,
-                                "epoch": cur_epoch,
-                                "last": last_snap,
-                                "recent_rows": recent.into_iter().collect::<Vec<_>>(),
-                            }));
-                        }
-                        if step < target_pats.len() && target_pats[step].1.is_match(&row.text) {
-                            matched_steps.push(json!({
-                                "step": step,
-                                "pattern": target_pats[step].0,
-                                "row": row,
-                            }));
-                            step += 1;
-                            if step == target_pats.len() {
-                                return Ok(json!({
-                                    "matched": true,
-                                    "from_disk": true,
-                                    "session": session_id,
-                                    "epoch": cur_epoch,
-                                    "matched_row": row,
-                                    "matched_steps": matched_steps,
-                                    "recent_rows": recent.into_iter().collect::<Vec<_>>(),
-                                    "last": last_snap,
-                                }));
-                            }
-                        }
+            let mut recent: VecDeque<Row> = VecDeque::with_capacity(30);
+            for row in disk_rows(&path, offset) {
+                if row.id >= first_mem {
+                    break;
+                }
+                if !scope_ok(&row, scan_from) {
+                    continue;
+                }
+                if recent.len() == 30 {
+                    recent.pop_front();
+                }
+                recent.push_back(row.clone());
+                if let Some((fp, _)) = fail_pats.iter().find(|(_, p)| p.is_match(&row.text)) {
+                    return Ok(json!({
+                        "matched": false,
+                        "failed": true,
+                        "fail_pattern": fp,
+                        "failed_row": row,
+                        "matched_steps": matched_steps,
+                        "from_disk": true,
+                        "session": session_id,
+                        "epoch": cur_epoch,
+                        "last": last_snap,
+                        "recent_rows": recent,
+                    }));
+                }
+                if target_pats[step].1.is_match(&row.text) {
+                    matched_steps.push(json!({
+                        "step": step,
+                        "pattern": target_pats[step].0,
+                        "row": row,
+                    }));
+                    step += 1;
+                    if step == target_pats.len() {
+                        return Ok(json!({
+                            "matched": true,
+                            "from_disk": true,
+                            "session": session_id,
+                            "epoch": cur_epoch,
+                            "matched_row": row,
+                            "matched_steps": matched_steps,
+                            "recent_rows": recent,
+                            "last": last_snap,
+                        }));
                     }
                 }
             }
@@ -1088,47 +1314,36 @@ impl SessionStore {
         source: Option<&str>,
         max_rows: usize,
     ) -> Vec<Row> {
-        let (path, first_mem, mut mem_rows) = {
+        let matches = |r: &Row| {
+            epoch.is_none_or(|ep| r.epoch == ep)
+                && source.is_none_or(|s| s.eq_ignore_ascii_case("ALL") || r.source.eq_ignore_ascii_case(s))
+        };
+        let (path, first_mem, mut rows) = {
             let st = self.inner.lock().unwrap();
             let first_mem = st.rows.front().map_or(1, |r| r.id);
-            let matched: Vec<Row> = st
-                .rows
-                .iter()
-                .filter(|r| {
-                    epoch.is_none_or(|ep| r.epoch == ep)
-                        && source.is_none_or(|s| s.eq_ignore_ascii_case("ALL") || r.source.eq_ignore_ascii_case(s))
-                })
-                .cloned()
-                .collect();
-            (st.path.clone(), first_mem, matched)
+            let mem: VecDeque<Row> = st.rows.iter().filter(|r| matches(r)).cloned().collect();
+            (st.path.clone(), first_mem, mem)
         };
-        if mem_rows.len() < max_rows && first_mem > 1 && path.is_file() {
+        while rows.len() > max_rows {
+            rows.pop_front();
+        }
+        let missing = max_rows - rows.len();
+        if missing > 0 && first_mem > 1 && path.is_file() {
             self.flush_writer();
-            if let Ok(f) = File::open(&path) {
-                let mut disk_rows = Vec::new();
-                for line in BufReader::new(f).lines().map_while(Result::ok) {
-                    if let Ok(row) = serde_json::from_str::<Row>(&line) {
-                        if row.id >= first_mem {
-                            break;
-                        }
-                        if epoch.is_none_or(|ep| row.epoch == ep)
-                            && source.is_none_or(|s| {
-                                s.eq_ignore_ascii_case("ALL") || row.source.eq_ignore_ascii_case(s)
-                            })
-                        {
-                            disk_rows.push(row);
-                        }
+            // 只保留最近的 missing 行，长录制不会整份读进内存。
+            let mut older: VecDeque<Row> = VecDeque::new();
+            for row in disk_rows(&path, 0).take_while(|r| r.id < first_mem) {
+                if matches(&row) {
+                    if older.len() == missing {
+                        older.pop_front();
                     }
+                    older.push_back(row);
                 }
-                disk_rows.extend(mem_rows);
-                mem_rows = disk_rows;
             }
+            older.append(&mut rows);
+            rows = older;
         }
-        if mem_rows.len() > max_rows {
-            mem_rows.split_off(mem_rows.len() - max_rows)
-        } else {
-            mem_rows
-        }
+        rows.into()
     }
 
     pub fn summarize_logs(&self, epoch: Option<u64>, source: Option<&str>, max_rows: usize) -> Value {
@@ -1196,11 +1411,13 @@ impl SessionStore {
                 .unwrap_or(0)
                 .cmp(&a["count"].as_u64().unwrap_or(0))
         });
+        let unique_templates = templates.len();
         templates.truncate(40);
 
         json!({
             "total_rows_analyzed": rows.len(),
-            "unique_templates": templates.len(),
+            "unique_templates": unique_templates,
+            "templates_truncated": unique_templates > templates.len(),
             "source_counts": source_counts,
             "top_templates": templates,
             "errors": errors,
@@ -1340,6 +1557,157 @@ pub struct FlashRequest {
     pub speed_khz: Option<u32>,
     pub jlink_dir: Option<String>,
     pub force: bool,
+    /// 省略时采用设置中的“自动解除 / 自动加读保护”。
+    pub unlock_protection: Option<bool>,
+    pub lock_after: Option<bool>,
+}
+
+/// 某个工程/目标自己的产物，绝不混入其他工程的文件。
+#[derive(Clone, Debug, Default)]
+struct Artifacts {
+    firmware: Option<PathBuf>,
+    elf: Option<PathBuf>,
+    map: Option<PathBuf>,
+    device: Option<String>,
+    rtt_address: Option<String>,
+    /// 最近一次编译失败的时间；早于它的产物属于旧代码。
+    failed_build_ms: Option<u64>,
+}
+
+fn existing(path: Option<&str>) -> Option<PathBuf> {
+    path.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+}
+
+fn is_elf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| ["axf", "elf", "out"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// 显式指定 .hex/.bin 时，同名且不比它新的 ELF 才能用来定位 RTT 与符号。
+fn companion_elf(firmware: &Path) -> Option<PathBuf> {
+    if is_elf_path(firmware) {
+        return Some(firmware.to_path_buf());
+    }
+    ["axf", "elf", "out"]
+        .iter()
+        .map(|ext| firmware.with_extension(ext))
+        .find(|p| p.is_file() && keil::hex_is_current(firmware, p))
+}
+
+fn same_project(a: &str, b: &str, custom_cmd: Option<&str>) -> bool {
+    let key = |raw: &str| {
+        let file = detect_project_kind(Some(raw), None, custom_cmd)
+            .map_or_else(|_| PathBuf::from(raw), |(_, p)| p);
+        let full = keil::clean_canonical_path(fs::canonicalize(&file).unwrap_or(file));
+        let text = full.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    a.trim() == b.trim() || key(a) == key(b)
+}
+
+fn parse_int(raw: &str) -> Option<(i128, bool)> {
+    let t = raw.trim();
+    let (neg, body) = t.strip_prefix('-').map_or((false, t), |b| (true, b));
+    let hex = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X"));
+    let value = match hex {
+        Some(h) => i128::from_str_radix(h, 16),
+        None if t.eq_ignore_ascii_case("true") => Ok(1),
+        None if t.eq_ignore_ascii_case("false") => Ok(0),
+        None => body.parse::<i128>(),
+    }
+    .ok()?;
+    Some((if neg { -value } else { value }, hex.is_some()))
+}
+
+/// 把用户输入编码为目标字节。类型省略时按符号大小推断；与符号大小不符时拒绝，避免改写相邻变量。
+fn encode_variable(kind: Option<&str>, value: &str, sym_size: u64) -> Result<(Vec<u8>, u32), String> {
+    let kind = kind.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    let kind = match kind {
+        Some(k) => k,
+        None => {
+            let looks_float = parse_int(value).is_none() && value.trim().parse::<f64>().is_ok();
+            match (sym_size, looks_float) {
+                (4, true) => "f32",
+                (8, true) => "f64",
+                (1, false) => "u8",
+                (2, false) => "u16",
+                (4, false) => "u32",
+                (8, false) => "u64",
+                (0, _) => return Err("符号表没有记录该变量的大小，请显式指定 type".into()),
+                (n, _) => {
+                    return Err(format!(
+                        "该变量占 {n} 字节且值 `{value}` 无法推断类型，请指定 type（结构体/数组用 hex）"
+                    ))
+                }
+            }
+            .to_owned()
+        }
+    };
+    if kind == "hex" {
+        let bytes = parse_hex_bytes(value)?;
+        if bytes.is_empty() {
+            return Err("hex 数据为空".into());
+        }
+        if sym_size > 0 && bytes.len() as u64 > sym_size {
+            return Err(format!(
+                "写入 {} 字节超出变量大小 {sym_size} 字节，会改写相邻变量；确需如此请用 write_memory",
+                bytes.len()
+            ));
+        }
+        return Ok((bytes, 0));
+    }
+    let bytes: Vec<u8> = match kind.as_str() {
+        "f32" | "float" => value
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("无效 f32 值：{value}"))?
+            .to_le_bytes()
+            .to_vec(),
+        "f64" | "double" => value
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("无效 f64 值：{value}"))?
+            .to_le_bytes()
+            .to_vec(),
+        "bool" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" => {
+            let signed = kind.starts_with('i');
+            let bits: u32 = kind.trim_start_matches(['u', 'i']).parse().unwrap_or(8);
+            let (v, is_hex) =
+                parse_int(value).ok_or_else(|| format!("无效 {kind} 值：{value}"))?;
+            // 有符号类型允许用十六进制直接写补码位模式。
+            let max = if signed && !is_hex {
+                (1i128 << (bits - 1)) - 1
+            } else {
+                (1i128 << bits) - 1
+            };
+            let min = if signed { -(1i128 << (bits - 1)) } else { 0 };
+            if v < min || v > max {
+                return Err(format!("{value} 超出 {kind} 范围"));
+            }
+            v.to_le_bytes()[..bits as usize / 8].to_vec()
+        }
+        other => {
+            return Err(format!(
+                "不支持的类型 `{other}`（bool/u8/i8/u16/i16/u32/i32/u64/i64/f32/f64/hex）"
+            ))
+        }
+    };
+    if sym_size > 0 && bytes.len() as u64 != sym_size {
+        return Err(format!(
+            "类型 {kind} 为 {} 字节，但该变量占 {sym_size} 字节，已拒绝写入；结构体成员/数组元素请用 write_memory 指定地址",
+            bytes.len()
+        ));
+    }
+    let width = if bytes.len() == 8 { 4 } else { bytes.len() as u32 };
+    Ok((bytes, width))
 }
 
 type CachedSym = (PathBuf, Option<SystemTime>, ElfSymbolizer);
@@ -1362,7 +1730,8 @@ pub struct Daemon {
     cached_probes: Mutex<Option<(Option<String>, Vec<ProbeListEntry>, Option<String>)>>,
     cached_sym: Mutex<Option<CachedSym>>,
     cached_svd: Mutex<Option<(PathBuf, Arc<SvdIndex>)>>,
-    prev_footprint: Mutex<Option<MemoryFootprint>>,
+    /// (工程|目标, 用量)，只在同一目标的两次编译之间计算增量。
+    prev_footprint: Mutex<Option<(String, MemoryFootprint)>>,
     flash_loop_guard: Mutex<(Option<String>, u32)>,
 }
 
@@ -1401,6 +1770,25 @@ impl Daemon {
             cached_svd: Mutex::new(None),
             prev_footprint: Mutex::new(None),
             flash_loop_guard: Mutex::new((None, 0)),
+        });
+
+        {
+            let cfg = daemon.config.lock().unwrap().clone();
+            if let Err(e) = store.set_boot_banner(cfg.boot_banner_regex.as_deref()) {
+                store.push_internal_alert(format!("⚠ {e}，已改用内置启动横幅规则"));
+            }
+            if let Some(note) = store.enforce_recordings_limit(cfg.recordings_max_mb) {
+                store.push_internal_alert(note);
+            }
+        }
+        // 低频日志也要及时落盘，否则进程被强制结束时会丢最后几十行。
+        let weak_store = Arc::downgrade(&store);
+        thread::spawn(move || {
+            while let Some(store) = weak_store.upgrade() {
+                store.flush_writer();
+                drop(store);
+                thread::sleep(Duration::from_secs(1));
+            }
         });
 
         let d1 = daemon.clone();
@@ -1456,8 +1844,47 @@ impl Daemon {
         Ok((path, clean))
     }
 
-    fn remember_connection_config(&self, cfg: AppConfig) {
+    /// 界面整份提交配置。`last_build` 由守护进程维护，不接受客户端可能过期的副本。
+    fn replace_settings(&self, cfg: AppConfig) -> Result<(PathBuf, AppConfig), String> {
+        if let Some(p) = cfg.boot_banner_regex.as_deref() {
+            Regex::new(p.trim()).map_err(|e| format!("启动横幅正则无效：{e}"))?;
+        }
+        let (path, clean) = self
+            .save_settings(|current| {
+                let last_build = current.last_build.take();
+                *current = cfg;
+                current.last_build = last_build;
+            })
+            .map_err(|e| format!("保存配置失败：{e}"))?;
+        self.store.set_boot_banner(clean.boot_banner_regex.as_deref())?;
+        if clean.recordings_max_mb > 0 {
+            if let Some(note) = self.store.enforce_recordings_limit(clean.recordings_max_mb) {
+                self.store.push_internal_alert(note);
+            }
+        }
+        Ok((path, clean))
+    }
+
+    /// 编译与烧录互斥：并发执行会读到写了一半的固件。
+    fn lock_job(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        match self.build_mutex.try_lock() {
+            Ok(g) => Ok(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let what = progress::current().map_or_else(
+                    || "编译或烧录".to_owned(),
+                    |j| format!("{}（{}）", if j.kind == "flash" { "烧录" } else { "编译" }, j.stage),
+                );
+                Err(format!("正在{what}，请等待完成后再试"))
+            }
+        }
+    }
+
+    fn remember_connection_config(&self, mut cfg: AppConfig) {
         let mut current = self.config.lock().unwrap();
+        // 连接请求里的 RTT 地址只对本次有效：重新编译后它就会过期。手填地址由保存配置写入。
+        cfg.rtt_address = current.rtt_address.clone();
+        cfg.last_build = current.last_build.clone();
         let _ = save_config(&cfg, Some(&self.config_path));
         *current = cfg;
     }
@@ -1506,16 +1933,29 @@ impl Daemon {
     }
 
     pub fn target_reset(&self, halt: bool, reset_mode: Option<&str>) -> Result<(), String> {
+        let before = self.store.epoch();
+        self.store.mark_action();
         if self.use_probe_rs_active() {
-            let mode = reset_mode.unwrap_or("normal");
-            self.probe_rs.reset(mode)?;
-            if halt {
-                self.probe_rs.halt()?;
-            }
-            Ok(())
+            self.probe_rs.reset(halt, reset_mode)?;
         } else {
-            self.jlink.reset(halt, reset_mode)
+            self.jlink.reset(halt, reset_mode)?;
         }
+        self.store.wait_epoch_after(before, EPOCH_SETTLE);
+        Ok(())
+    }
+
+    /// 通过串口 RTS 拉低复位脚。芯片启动日志会立刻到来，因此先切分 Epoch 再动作。
+    pub fn uart_rts_reset(&self, ms: u64) -> Result<(), String> {
+        if self.uart.status().active {
+            self.store.push(
+                "SYS".into(),
+                None,
+                None,
+                "=== TARGET RESET (UART RTS) ===".into(),
+                true,
+            );
+        }
+        self.uart.pulse_reset(ms)
     }
 
     pub fn target_halt(&self) -> Result<(), String> {
@@ -1523,6 +1963,14 @@ impl Daemon {
             self.probe_rs.halt()
         } else {
             self.jlink.halt()
+        }
+    }
+
+    fn list_breakpoints(&self) -> Result<Vec<jlink::BreakpointInfo>, String> {
+        if self.use_probe_rs_active() {
+            self.probe_rs.list_breakpoints()
+        } else {
+            self.jlink.list_breakpoints()
         }
     }
 
@@ -1678,6 +2126,7 @@ impl Daemon {
             None
         };
         self.stop_demo();
+        self.store.mark_action();
         self.activate_probe_transport(&cfg, rtt_addr)?;
         self.remember_connection_config(cfg);
         self.store.set_label("硬件采集");
@@ -1710,6 +2159,7 @@ impl Daemon {
             .ok_or_else(|| "未检测到可用串口，请在左侧手动输入或选择 COM 口".to_owned())?;
         let port = validate_com_name(port_raw)?;
         self.stop_demo();
+        self.store.mark_action();
         let res = self.activate_uart_transport(port, &cfg);
         self.remember_connection_config(cfg);
         res?;
@@ -1750,6 +2200,7 @@ impl Daemon {
         };
 
         self.stop_demo();
+        self.store.mark_action();
 
         let mut ok_count = 0usize;
         let mut errs: Vec<String> = Vec::new();
@@ -1819,70 +2270,114 @@ impl Daemon {
         Ok(json!({ "ok": true, "uart": self.uart.status() }))
     }
 
-    pub fn resolve_active_rtt_addr(&self, cfg: &AppConfig) -> Option<u32> {
-        if let Some(proj) = cfg.project_path.as_deref() {
-            if let Ok(info) = inspect_project(Some(proj), None, cfg.custom_build_cmd.as_deref()) {
-                let target = cfg
-                    .target_name
-                    .as_deref()
-                    .and_then(|n| {
-                        info.targets
-                            .iter()
-                            .find(|t| t.name.eq_ignore_ascii_case(n))
-                    })
-                    .or_else(|| info.targets.first());
-                if let Some(t) = target {
-                    if let Some(ref addr) = t.rtt_address {
-                        if let Ok(parsed) = parse_hex_addr(addr) {
-                            return Some(parsed);
-                        }
-                    }
-                    if let Some(found) = resolve_rtt_address(
-                        t.elf_path.as_deref().map(Path::new),
-                        t.map_path.as_deref().map(Path::new),
-                    ) {
-                        return Some(found);
-                    }
+    /// 定位工程/目标自己的产物：优先用本工具最近一次编译的记录，其次解析工程文件。
+    /// 目标名对不上时报错，不会悄悄换成第一个目标。
+    fn project_artifacts(
+        &self,
+        cfg: &AppConfig,
+        project: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Artifacts, String> {
+        let custom_cmd = cfg.custom_build_cmd.as_deref();
+        let project = project.map(str::trim).filter(|s| !s.is_empty());
+        let target = target.map(str::trim).filter(|s| !s.is_empty());
+        let mut failed_build_ms = None;
+
+        if let Some(last) = cfg.last_build.as_ref() {
+            let project_ok = match project {
+                Some(p) => {
+                    !last.project_path.is_empty() && same_project(p, &last.project_path, custom_cmd)
+                }
+                None => last.project_path.is_empty(),
+            };
+            if project_ok && target.is_none_or(|t| t.eq_ignore_ascii_case(&last.target_name)) {
+                failed_build_ms = (!last.success).then_some(last.finished_ms);
+                let firmware = existing(last.firmware_path.as_deref());
+                if firmware.is_some() {
+                    let elf = existing(last.elf_path.as_deref());
+                    // 在 IDE 里重新编译过时 hex 可能已落后于 elf，此时烧录 elf。
+                    let firmware = match (&firmware, &elf) {
+                        (Some(f), Some(e)) if !keil::hex_is_current(f, e) => Some(e.clone()),
+                        _ => firmware,
+                    };
+                    return Ok(Artifacts {
+                        firmware,
+                        elf,
+                        map: existing(last.map_path.as_deref()),
+                        failed_build_ms,
+                        ..Default::default()
+                    });
                 }
             }
         }
-        if let Some(fw) = cfg.custom_firmware_path.as_deref() {
-            return resolve_rtt_address(Some(Path::new(fw)), None);
-        }
-        None
+
+        let Some(project) = project else {
+            return Ok(Artifacts {
+                failed_build_ms,
+                ..Default::default()
+            });
+        };
+        let info = inspect_project(Some(project), None, custom_cmd)?;
+        let by_name = |n: &str| info.targets.iter().find(|t| t.name.eq_ignore_ascii_case(n));
+        let found = match target {
+            None => info.targets.first(),
+            Some(t) => {
+                let default_preset = info.presets.first().map(String::as_str);
+                by_name(t).or_else(|| match t.split_once("::") {
+                    // 只有默认 preset 的构建目录被解析过，其他 preset 需要先编译。
+                    Some((preset, exec)) if default_preset == Some(preset) => by_name(exec),
+                    None if default_preset == Some(t) && info.targets.len() == 1 => {
+                        info.targets.first()
+                    }
+                    _ => None,
+                })
+            }
+        };
+        let Some(t) = found else {
+            let names: Vec<&str> = info.targets.iter().map(|t| t.name.as_str()).collect();
+            let wanted = target.unwrap_or_default();
+            if info.presets.iter().any(|p| wanted.split("::").next() == Some(p)) {
+                return Err(format!("尚未编译过 `{wanted}`，请先编译或显式传入 firmware_path"));
+            }
+            return Err(format!(
+                "工程中没有名为 `{wanted}` 的目标，可用目标：{}",
+                names.join(" / ")
+            ));
+        };
+        let elf = existing(t.elf_path.as_deref());
+        Ok(Artifacts {
+            firmware: existing(t.hex_path.as_deref())
+                .or_else(|| elf.clone())
+                .or_else(|| existing(t.firmware_path.as_deref())),
+            elf,
+            map: existing(t.map_path.as_deref()),
+            device: t.device.clone().filter(|d| !d.is_empty()),
+            rtt_address: t.rtt_address.clone(),
+            failed_build_ms,
+        })
+    }
+
+    fn active_artifacts(&self, cfg: &AppConfig) -> Artifacts {
+        self.project_artifacts(cfg, cfg.project_path.as_deref(), cfg.target_name.as_deref())
+            .unwrap_or_default()
+    }
+
+    pub fn resolve_active_rtt_addr(&self, cfg: &AppConfig) -> Option<u32> {
+        let art = self.active_artifacts(cfg);
+        art.rtt_address
+            .as_deref()
+            .and_then(|a| parse_hex_addr(a).ok())
+            .or_else(|| resolve_rtt_address(art.elf.as_deref(), art.map.as_deref()))
+            .or_else(|| {
+                let fw = existing(cfg.custom_firmware_path.as_deref())?;
+                resolve_rtt_address(companion_elf(&fw).as_deref(), None)
+            })
     }
 
     pub fn resolve_active_elf_path(&self, cfg: &AppConfig) -> Option<PathBuf> {
-        if let Some(proj) = cfg.project_path.as_deref() {
-            if let Ok(info) = inspect_project(Some(proj), None, cfg.custom_build_cmd.as_deref()) {
-                let target = cfg
-                    .target_name
-                    .as_deref()
-                    .and_then(|n| {
-                        info.targets
-                            .iter()
-                            .find(|t| t.name.eq_ignore_ascii_case(n))
-                    })
-                    .or_else(|| info.targets.first());
-                if let Some(p) = target.and_then(|t| t.elf_path.as_deref()).map(PathBuf::from) {
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                }
-            }
-        }
-        if let Some(fw) = cfg.custom_firmware_path.as_deref() {
-            let p = PathBuf::from(fw);
-            let ext = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if (ext == "axf" || ext == "elf" || ext == "out") && p.is_file() {
-                return Some(p);
-            }
-        }
-        None
+        self.active_artifacts(cfg)
+            .elf
+            .or_else(|| companion_elf(&existing(cfg.custom_firmware_path.as_deref())?))
     }
 
     pub fn send(&self, req: SendRequest) -> Result<Value, String> {
@@ -1910,6 +2405,8 @@ impl Daemon {
         };
 
         let target = req.target.trim().to_ascii_lowercase();
+        // 设备可能在写入返回前就已应答，因此先记录起点。
+        self.store.mark_action();
         let sent = match target.as_str() {
             "uart" | "com" => {
                 let n = self.uart.write(payload.clone())?;
@@ -1951,10 +2448,19 @@ impl Daemon {
     }
 
     pub fn build(&self, req: BuildRequest) -> Result<Value, String> {
-        let _build_lock = self.build_mutex.lock().unwrap();
+        let _build_lock = self.lock_job()?;
+        let _job = progress::begin("build", "编译中");
         let cfg = self.config.lock().unwrap().clone();
         let proj = req.project_path.or(cfg.project_path.clone());
-        let target = req.target_name.or(cfg.target_name.clone());
+        let project_changed = match (proj.as_deref(), cfg.project_path.as_deref()) {
+            (Some(a), Some(b)) => !same_project(a, b, cfg.custom_build_cmd.as_deref()),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        // 旧工程的目标名对新工程没有意义。
+        let target = req
+            .target_name
+            .or(cfg.target_name.clone().filter(|_| !project_changed));
         let uv4 = req.uv4_path.or(cfg.uv4_path.clone());
         let custom_cmd = req.custom_build_cmd.or(cfg.custom_build_cmd.clone());
         let timeout = req.timeout_secs.unwrap_or(120);
@@ -1982,22 +2488,68 @@ impl Daemon {
             custom_build_cmd: custom_cmd.as_deref(),
             custom_firmware_path: cfg.custom_firmware_path.as_deref(),
             device_hint: cfg.device.as_deref(),
+        })
+        .inspect_err(|e| {
+            // 编译器没能启动也算编译失败，否则随后的烧录会把旧产物当成新固件。
+            let mut next = self.config.lock().unwrap();
+            let same = !project_changed && (target.is_none() || target == next.target_name);
+            if let Some(last) = next.last_build.as_mut().filter(|_| same) {
+                last.success = false;
+                last.finished_ms = now_ms();
+                let _ = save_config(&next, Some(&self.config_path));
+            }
+            self.store
+                .push("SYS".into(), None, None, format!("编译未能执行：{e}"), false);
         })?;
 
-        // Update persisted config with resolved target/device/project when build inspected it.
         {
             let mut next = self.config.lock().unwrap();
-            next.project_path = Some(result.project_path.clone());
+            let target_changed = next.target_name.as_deref() != Some(result.target_name.as_str());
+            if project_changed {
+                // 手填项都是针对旧工程的，带到新工程会连错地址、用错固件和寄存器描述。
+                next.rtt_address = None;
+                next.svd_path = None;
+                if result.toolchain != "custom" {
+                    next.custom_firmware_path = None;
+                }
+            }
+            if proj.is_some() {
+                next.project_path = Some(result.project_path.clone());
+            }
             next.target_name = Some(result.target_name.clone());
-            if !result.device.is_empty() {
+            if !result.device.is_empty()
+                && (project_changed || target_changed || next.device.is_none())
+            {
                 next.device = Some(result.device.clone());
             }
-            if let Some(ref addr) = result.rtt_address {
-                next.rtt_address = Some(addr.clone());
-            }
-            if let Some(ref fw) = result.firmware_path {
-                next.custom_firmware_path = Some(fw.clone());
-            }
+            let recorded_project = if proj.is_some() {
+                result.project_path.clone()
+            } else {
+                String::new()
+            };
+            let previous = next.last_build.take().filter(|b| {
+                b.project_path == recorded_project && b.target_name == result.target_name
+            });
+            next.last_build = Some(if result.success {
+                LastBuild {
+                    project_path: recorded_project,
+                    target_name: result.target_name.clone(),
+                    success: true,
+                    firmware_path: result.firmware_path.clone(),
+                    elf_path: result.axf_path.clone(),
+                    map_path: result.map_path.clone(),
+                    finished_ms: now_ms(),
+                }
+            } else {
+                // 保留上次成功的产物供符号解析（芯片里运行的仍是它），但标记为失败以阻止误烧。
+                LastBuild {
+                    project_path: recorded_project,
+                    target_name: result.target_name.clone(),
+                    success: false,
+                    finished_ms: now_ms(),
+                    ..previous.unwrap_or_default()
+                }
+            });
             let _ = save_config(&next, Some(&self.config_path));
         }
 
@@ -2013,6 +2565,9 @@ impl Daemon {
             )
         };
         self.store.push("SYS".into(), None, None, summary, false);
+        if let Some(note) = result.artifact_note.as_deref() {
+            self.store.push("SYS".into(), None, None, format!("⚠ {note}"), false);
+        }
 
         let mut out = serde_json::to_value(&result).map_err(|e| e.to_string())?;
         if let Some(mut fp) = compute_footprint(
@@ -2022,84 +2577,107 @@ impl Daemon {
             result.ram_limit_bytes,
         ) {
             let mut prev = self.prev_footprint.lock().unwrap();
-            if let Some(ref old) = *prev {
+            let key = format!("{}|{}", result.project_path, result.target_name);
+            if let Some((_, old)) = prev.as_ref().filter(|(k, _)| *k == key) {
                 fp.flash_delta_bytes =
                     Some(fp.flash_used_bytes as i64 - old.flash_used_bytes as i64);
                 fp.ram_delta_bytes = Some(fp.ram_used_bytes as i64 - old.ram_used_bytes as i64);
             }
-            *prev = Some(fp.clone());
+            *prev = Some((key, fp.clone()));
             out["footprint"] = serde_json::to_value(&fp).unwrap_or(Value::Null);
         }
         Ok(out)
     }
 
     pub fn flash(&self, req: FlashRequest) -> Result<Value, String> {
+        let _job_lock = self.lock_job()?;
+        let _job = progress::begin("flash", "准备固件");
         let cfg = self.config.lock().unwrap().clone();
-        let proj_path = req.project_path.or(cfg.project_path.clone());
-        let target_name = req.target_name.or(cfg.target_name.clone());
+        let custom_cmd = cfg.custom_build_cmd.as_deref();
+        let same_as_configured = match (req.project_path.as_deref(), cfg.project_path.as_deref()) {
+            (Some(a), Some(b)) => same_project(a, b, custom_cmd),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let project = req.project_path.or(cfg.project_path.clone());
+        let target = req
+            .target_name
+            .or(cfg.target_name.clone().filter(|_| same_as_configured));
+        let same_target = same_as_configured && target == cfg.target_name;
 
-        let mut proj_device: Option<String> = None;
-        let mut proj_axf: Option<PathBuf> = None;
-        let mut proj_hex: Option<PathBuf> = None;
-        let mut proj_map: Option<PathBuf> = None;
+        let artifacts = self.project_artifacts(&cfg, project.as_deref(), target.as_deref());
+        let explicit = req
+            .firmware_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
-        if let Some(ref p) = proj_path {
-            if let Ok(info) = inspect_project(Some(p), None, cfg.custom_build_cmd.as_deref()) {
-                if let Some(t) = target_name
-                    .as_deref()
-                    .and_then(|n| info.targets.iter().find(|t| t.name.eq_ignore_ascii_case(n)))
-                    .or_else(|| info.targets.first())
-                {
-                    if let Some(ref d) = t.device {
-                        if !d.is_empty() {
-                            proj_device = Some(d.clone());
-                        }
-                    }
-                    if let Some(ref e) = t.elf_path {
-                        let ep = PathBuf::from(e);
-                        if ep.is_file() {
-                            proj_axf = Some(ep);
-                        }
-                    }
-                    if let Some(ref h) = t.hex_path {
-                        let hp = PathBuf::from(h);
-                        if hp.is_file() {
-                            proj_hex = Some(hp);
-                        }
-                    }
-                    if let Some(ref m) = t.map_path {
-                        let mp = PathBuf::from(m);
-                        if mp.is_file() {
-                            proj_map = Some(mp);
-                        }
-                    }
+        let (firmware, elf_path, map_path, proj_device) = if let Some(fw) = explicit {
+            // 指定了固件时，工程信息只在它确实是该工程的产物时才采用。
+            let art = artifacts.unwrap_or_default();
+            let belongs = art.firmware.as_deref() == Some(fw.as_path())
+                || art.elf.as_deref() == Some(fw.as_path());
+            let elf = if belongs { art.elf } else { companion_elf(&fw) };
+            (fw, elf, art.map.filter(|_| belongs), art.device)
+        } else {
+            let art = artifacts?;
+            let manual = existing(cfg.custom_firmware_path.as_deref()).filter(|_| same_as_configured);
+            let (fw, elf, map) = match (art.firmware, manual) {
+                (Some(fw), _) => {
+                    let elf = art.elf.or_else(|| companion_elf(&fw));
+                    (fw, elf, art.map)
+                }
+                (None, Some(fw)) => {
+                    let elf = companion_elf(&fw);
+                    (fw, elf, None)
+                }
+                (None, None) => {
+                    return Err(
+                        "没有找到当前工程的固件，请先编译，或传入固件路径（.hex / .axf / .elf / .bin）"
+                            .into(),
+                    )
+                }
+            };
+            if let Some(failed_ms) = art.failed_build_ms {
+                let built_ms = fs::metadata(&fw)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as u64);
+                if built_ms <= failed_ms {
+                    return Err(format!(
+                        "最近一次编译失败，{} 是修改前的旧固件，已拒绝烧录。请先修复编译错误；确实要烧旧固件请显式传入 firmware_path",
+                        fw.display()
+                    ));
                 }
             }
-        }
+            (fw, elf, map, art.device)
+        };
+        let elf_path = req.elf_path.map(PathBuf::from).or(elf_path);
+        let map_path = req.map_path.map(PathBuf::from).or(map_path);
 
-        let firmware = req
-            .firmware_path
-            .map(PathBuf::from)
-            .or_else(|| proj_hex.clone())
-            .or_else(|| proj_axf.clone())
-            .or_else(|| cfg.custom_firmware_path.as_deref().map(PathBuf::from))
-            .ok_or_else(|| "请提供待烧录的固件路径（.hex / .axf / .elf / .bin）或先编译工程".to_owned())?;
-
-        let elf_path = req.elf_path.map(PathBuf::from).or(proj_axf).or_else(|| {
-            let ext = firmware
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            (ext == "axf" || ext == "elf" || ext == "out").then(|| firmware.clone())
-        });
-        let map_path = req.map_path.map(PathBuf::from).or(proj_map);
-
+        let configured_device = cfg.device.clone().filter(|s| !s.trim().is_empty());
         let device = req
             .device
-            .or(cfg.device.clone())
-            .or(proj_device)
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if same_target {
+                    configured_device.or(proj_device)
+                } else {
+                    // 换了工程/目标：以它自己声明的芯片为准，而不是上一个工程的。
+                    let declared = proj_device.or_else(|| {
+                        let info = inspect_project(project.as_deref(), None, custom_cmd).ok()?;
+                        let name = target.as_deref();
+                        info.targets
+                            .into_iter()
+                            .find(|t| name.is_none_or(|n| t.name.eq_ignore_ascii_case(n)))?
+                            .device
+                            .filter(|d| !d.is_empty())
+                    });
+                    declared.or(configured_device)
+                }
+            })
             .ok_or_else(|| "请指定 MCU 芯片型号（如 STM32F407ZG）".to_owned())?;
 
         let base_addr = match req.base_addr.as_deref() {
@@ -2108,12 +2686,21 @@ impl Daemon {
         };
         let explicit_rtt = match req.rtt_address.as_deref() {
             Some(s) if !s.trim().is_empty() => Some(parse_hex_addr(s)?),
+            // 固件自带的符号最准确；解析不到时才用手填地址，仍没有则由后端扫描 RAM。
+            _ if resolve_rtt_address(elf_path.as_deref(), map_path.as_deref()).is_none()
+                && same_as_configured =>
+            {
+                cfg.rtt_address.as_deref().and_then(|a| parse_hex_addr(a).ok())
+            }
             _ => None,
         };
-        let selector = req.probe_id.or_else(|| cfg.probe_serial.clone());
-        let serial_number = req
-            .serial_number
-            .or_else(|| selector.as_deref().and_then(|s| s.parse::<u32>().ok()));
+        let selector = req
+            .probe_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| req.serial_number.filter(|n| *n > 0).map(|n| n.to_string()))
+            .or_else(|| cfg.probe_serial.clone())
+            .map(|s| s.trim().strip_prefix("jlink:").unwrap_or(s.trim()).to_owned());
+        let serial_number = selector.as_deref().and_then(|s| s.parse::<u32>().ok());
 
         let backend = self.select_effective_backend(
             req.probe_backend.as_deref(),
@@ -2127,6 +2714,8 @@ impl Daemon {
             map_path,
             explicit_rtt_addr: explicit_rtt,
             force: req.force,
+            unlock_protection: req.unlock_protection.unwrap_or(cfg.auto_unlock_protection),
+            lock_after: req.lock_after.unwrap_or(cfg.auto_lock_protection),
             connect: JLinkConnectParams {
                 jlink_dir: req.jlink_dir.or(cfg.jlink_dir.clone()),
                 serial_number,
@@ -2137,6 +2726,8 @@ impl Daemon {
             },
         };
 
+        let before = self.store.epoch();
+        self.store.mark_action();
         let res = if backend == "probe_rs" {
             let _ = self.jlink.disconnect();
             if let Some(ref ep) = elf_path {
@@ -2155,17 +2746,15 @@ impl Daemon {
         };
 
         *self.rtt_mode.lock().unwrap() = "direct".into();
-        if let Some(ref addr) = res.rtt_address {
-            let mut guard = self.config.lock().unwrap();
-            if guard.rtt_address.as_deref() != Some(addr.as_str()) {
-                guard.rtt_address = Some(addr.clone());
-                let _ = save_config(&guard, Some(&self.config_path));
-            }
-        }
+        // 等复位产生的新 Epoch 入库，紧接着的断言才会以新固件的日志为起点。
+        self.store.wait_epoch_after(before, EPOCH_SETTLE);
         let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
         if let Some(ref sha) = res.sha256 {
             let mut guard = self.flash_loop_guard.lock().unwrap();
-            if guard.0.as_ref() == Some(sha) {
+            if res.protection.as_ref().is_some_and(|p| p.locked) {
+                // 出厂批量烧录本来就是同一份固件反复写入不同的板子。
+                *guard = (None, 0);
+            } else if guard.0.as_ref() == Some(sha) {
                 guard.1 += 1;
             } else {
                 *guard = (Some(sha.clone()), 1);
@@ -2277,10 +2866,13 @@ impl Daemon {
         svd_override: Option<&str>,
         peripheral: &str,
         register: Option<&str>,
+        include_side_effects: bool,
     ) -> Result<Value, String> {
         let idx = self.resolve_svd(svd_override)?;
         let periph = idx.get_peripheral(peripheral)?;
-        let target_regs: Vec<_> = match register.map(str::trim).filter(|s| !s.is_empty()) {
+        let single = register.map(str::trim).filter(|s| !s.is_empty());
+        let mut skipped: Vec<Value> = Vec::new();
+        let target_regs: Vec<_> = match single {
             Some(rname) => {
                 let found = periph
                     .registers
@@ -2289,11 +2881,25 @@ impl Daemon {
                     .ok_or_else(|| format!("外设 {} 中未找到寄存器 `{rname}`", periph.name))?;
                 vec![found]
             }
-            None => periph.registers.iter().take(48).collect(),
+            None => periph
+                .registers
+                .iter()
+                .take(SVD_BULK_LIMIT)
+                .filter(|reg| {
+                    let hazard = bulk_read_hazard(periph, reg).filter(|_| !include_side_effects);
+                    if let Some(reason) = &hazard {
+                        skipped.push(json!({
+                            "name": reg.name,
+                            "address": format!("0x{:08X}", reg.address),
+                            "reason": reason,
+                        }));
+                    }
+                    hazard.is_none()
+                })
+                .collect(),
         };
 
-        let mut decoded = Vec::with_capacity(target_regs.len());
-        for reg in target_regs {
+        let read_one = |reg: &svd::SvdRegisterInfo| -> Result<_, String> {
             let addr = u32::try_from(reg.address)
                 .map_err(|_| format!("寄存器地址超出 32 位范围: 0x{:X}", reg.address))?;
             let width = match reg.size_bits {
@@ -2301,20 +2907,41 @@ impl Daemon {
                 16 => 2,
                 _ => 4,
             };
-            let bytes = self.target_read_mem(addr, (width as usize).min(4), width)?;
-            let mut raw = 0u32;
-            for (i, b) in bytes.iter().take(4).enumerate() {
-                raw |= u32::from(*b) << (i * 8);
+            let bytes = self.target_read_mem(addr, width as usize, width)?;
+            let raw = bytes
+                .iter()
+                .take(4)
+                .enumerate()
+                .fold(0u32, |acc, (i, b)| acc | u32::from(*b) << (i * 8));
+            Ok(decode_register_value(reg, raw))
+        };
+        let mut decoded = Vec::with_capacity(target_regs.len());
+        let mut first_err = None;
+        for reg in target_regs {
+            match read_one(reg) {
+                Ok(v) => decoded.push(v),
+                Err(e) => {
+                    skipped.push(json!({
+                        "name": reg.name,
+                        "address": format!("0x{:08X}", reg.address),
+                        "reason": format!("读取失败：{e}"),
+                    }));
+                    first_err.get_or_insert(e);
+                }
             }
-            decoded.push(decode_register_value(reg, raw));
+        }
+        // 个别寄存器不可访问（时钟未开、保留区）不影响其余；全部失败则如实报错。
+        if let (true, Some(e)) = (decoded.is_empty(), first_err) {
+            return Err(e);
         }
 
         Ok(json!({
             "svd_path": idx.path,
             "peripheral": periph.name,
             "base_address": format!("0x{:08X}", periph.base_address),
-            "truncated": register.is_none() && periph.registers.len() > 48,
+            "truncated": single.is_none() && periph.registers.len() > SVD_BULK_LIMIT,
             "registers": decoded,
+            "skipped": skipped,
         }))
     }
 
@@ -2385,13 +3012,16 @@ impl Daemon {
         };
         let bytes = self.target_read_mem(sym.addr_u32, sz, width)?;
         let hex = bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
-        let scalar: Value = match kind_hint.unwrap_or("") {
+        let scalar: Value = match kind_hint.unwrap_or("").trim().to_ascii_lowercase().as_str() {
             "i8" if !bytes.is_empty() => json!(bytes[0] as i8),
             "u8" if !bytes.is_empty() => json!(bytes[0]),
             "i16" if bytes.len() >= 2 => json!(i16::from_le_bytes([bytes[0], bytes[1]])),
             "u16" if bytes.len() >= 2 => json!(u16::from_le_bytes([bytes[0], bytes[1]])),
             "i32" if bytes.len() >= 4 => json!(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
             "f32" if bytes.len() >= 4 => json!(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+            "f64" if bytes.len() == 8 => json!(f64::from_le_bytes(bytes[..8].try_into().unwrap())),
+            "i64" if bytes.len() == 8 => json!(i64::from_le_bytes(bytes[..8].try_into().unwrap())),
+            _ if bytes.len() == 8 => json!(u64::from_le_bytes(bytes[..8].try_into().unwrap())),
             _ if bytes.len() == 4 => json!(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
             _ if bytes.len() == 2 => json!(u16::from_le_bytes([bytes[0], bytes[1]])),
             _ if bytes.len() == 1 => json!(bytes[0]),
@@ -2404,47 +3034,16 @@ impl Daemon {
         }))
     }
 
-    pub fn write_variable(&self, name: &str, kind: &str, value_str: &str) -> Result<Value, String> {
+    pub fn write_variable(&self, name: &str, kind: Option<&str>, value_str: &str) -> Result<Value, String> {
         let cfg = self.config.lock().unwrap().clone();
         let elf = self
             .resolve_active_elf_path(&cfg)
             .ok_or_else(|| "需要可用的 .axf/.elf 符号表才能按变量名写入".to_owned())?;
         let sym = find_symbol(&elf, name)?;
-        let (bytes, width): (Vec<u8>, u32) = match kind.trim().to_ascii_lowercase().as_str() {
-            "u8" => {
-                let v = if value_str.trim().starts_with("0x") {
-                    u8::from_str_radix(&value_str.trim()[2..], 16).map_err(|_| "无效 u8 值")?
-                } else {
-                    value_str.trim().parse::<u8>().map_err(|_| "无效 u8 值")?
-                };
-                (vec![v], 1)
-            }
-            "i8" => {
-                let v = value_str.trim().parse::<i8>().map_err(|_| "无效 i8 值")?;
-                (vec![v as u8], 1)
-            }
-            "u16" => {
-                let v = u16::try_from(parse_hex_addr(value_str)?).map_err(|_| "超出 u16 范围")?;
-                (v.to_le_bytes().to_vec(), 2)
-            }
-            "i16" => {
-                let v = value_str.trim().parse::<i16>().map_err(|_| "无效 i16 值")?;
-                (v.to_le_bytes().to_vec(), 2)
-            }
-            "i32" => {
-                let v = value_str.trim().parse::<i32>().map_err(|_| "无效 i32 值")?;
-                (v.to_le_bytes().to_vec(), 4)
-            }
-            "f32" => {
-                let v = value_str.trim().parse::<f32>().map_err(|_| "无效 f32 值")?;
-                (v.to_le_bytes().to_vec(), 4)
-            }
-            "hex" => (parse_hex_bytes(value_str)?, 0),
-            _ => {
-                let v = parse_hex_addr(value_str)?;
-                (v.to_le_bytes().to_vec(), 4)
-            }
-        };
+        if sym.kind.to_ascii_lowercase().contains("func") {
+            return Err(format!("`{}` 是函数而不是变量，已拒绝写入", sym.name));
+        }
+        let (bytes, width) = encode_variable(kind, value_str, sym.size)?;
         let written = self.target_write_mem(sym.addr_u32, bytes, width)?;
         Ok(json!({
             "ok": true,
@@ -2455,6 +3054,7 @@ impl Daemon {
     }
 
     pub fn expect_logs(&self, req: ExpectRequest) -> Result<Value, String> {
+        let after = self.store.resolve_after(req.after, req.session.as_deref());
         let mut patterns = req.patterns.unwrap_or_default();
         if patterns.is_empty() {
             if let Some(p) = req.pattern {
@@ -2465,15 +3065,20 @@ impl Daemon {
         let mut res = self.store.expect_logs(
             &patterns,
             &fail_patterns,
-            req.after.unwrap_or(0),
+            after,
             req.regex,
             req.source.as_deref(),
             req.epoch,
             req.timeout_ms.unwrap_or(10_000),
         )?;
 
-        if res["timed_out"].as_bool() == Some(true) && req.on_timeout_diagnose != Some(false) {
-            let cfg = self.config.lock().unwrap().clone();
+        res["after"] = json!(after);
+
+        let cfg = self.config.lock().unwrap().clone();
+        let timed_out = res["timed_out"].as_bool() == Some(true);
+        if timed_out && cfg.no_auto_halt {
+            res["diagnosis_skipped"] = json!(NO_AUTO_HALT_NOTE);
+        } else if timed_out && req.on_timeout_diagnose != Some(false) {
             let elf = self.resolve_active_elf_path(&cfg);
             if self.active_probe_status().connected {
                 let sample = |elf_p: Option<PathBuf>| {
@@ -2498,59 +3103,106 @@ impl Daemon {
         Ok(res)
     }
 
-    pub fn snapshot(&self, log_tail: usize) -> Value {
+    /// 诊断需要短暂暂停 CPU；`diagnose = false` 或实时目标保护开启时只读状态与日志。
+    pub fn snapshot(&self, log_tail: usize, diagnose: bool) -> Value {
+        let protected = self.config.lock().unwrap().no_auto_halt;
         let status = self.status_json_with_refresh(false);
         let logs = self.store.query_page(&LogQuery {
             tail: Some(log_tail.clamp(10, 200)),
             compact: true,
             ..Default::default()
         });
-        let diag = if self.active_probe_status().connected {
+        let diag = if diagnose && !protected && self.active_probe_status().connected {
             self.diagnose(None).ok()
         } else {
             None
         };
-        let footprint = self.prev_footprint.lock().unwrap().clone();
+        let footprint = self.prev_footprint.lock().unwrap().as_ref().map(|(_, fp)| fp.clone());
         json!({
             "status": status,
             "logs": logs,
             "diagnosis": diag,
+            "diagnosis_skipped": (diagnose && protected).then_some(NO_AUTO_HALT_NOTE),
             "footprint": footprint,
         })
     }
 
     pub fn target_power(&self, action: &str) -> Result<Value, String> {
-        let cfg = self.config.lock().unwrap().clone();
         let act = action.trim().to_ascii_lowercase();
-        if let Some(ref custom) = cfg.power_cycle_cmd {
-            let out = std::process::Command::new("cmd")
-                .args(["/C", custom])
+        let label = match act.as_str() {
+            "on" => "开启",
+            "off" => "关闭",
+            "cycle" => "断电重启",
+            _ => return Err(format!("不支持的电源动作 `{action}`（支持 on / off / cycle）")),
+        };
+        let custom = self
+            .config
+            .lock()
+            .unwrap()
+            .power_cycle_cmd
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        // 上电后设备立刻输出启动日志，先切分 Epoch 再动作。
+        let announce = |via: &str| {
+            self.store.push(
+                "SYS".into(),
+                None,
+                None,
+                format!("=== {via}供电{label} ==="),
+                act != "off",
+            );
+        };
+
+        if let Some(custom) = custom {
+            announce("外部电源脚本：");
+            let mut cmd = shell_command(&custom.replace("{action}", &act));
+            cmd.env("PROBEDOCK_POWER_ACTION", &act)
+                .stdin(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            let out = cmd
                 .output()
                 .map_err(|e| format!("执行自定义电源脚本失败: {e}"))?;
+            if !out.status.success() {
+                self.store.push(
+                    "SYS".into(),
+                    None,
+                    None,
+                    format!("⚠ 电源脚本返回失败 ({})", out.status),
+                    false,
+                );
+            }
             return Ok(json!({
                 "ok": out.status.success(),
                 "mode": "custom_cmd",
+                "action": act,
                 "status_code": out.status.code(),
-                "stdout": String::from_utf8_lossy(&out.stdout),
-                "stderr": String::from_utf8_lossy(&out.stderr),
+                "stdout": discover::decode_windows_text(&out.stdout),
+                "stderr": discover::decode_windows_text(&out.stderr),
             }));
         }
+
+        if self.use_probe_rs_active() {
+            return Err(
+                "当前探针（ST-Link / CMSIS-DAP，probe-rs 后端）不能控制目标供电；请在设置中填写外部电源脚本，或改用 J-Link"
+                    .into(),
+            );
+        }
+        if !self.jlink.status().connected {
+            return Err("J-Link 未连接，无法控制 5V 供电".into());
+        }
+        announce("J-Link 5V ");
         match act.as_str() {
-            "on" => {
-                self.jlink.set_target_power(true)?;
-                self.store.push("SYS".into(), None, None, "J-Link 5V 供电已开启".into(), false);
-            }
-            "off" => {
-                self.jlink.set_target_power(false)?;
-                self.store.push("SYS".into(), None, None, "J-Link 5V 供电已关闭".into(), false);
-            }
-            "cycle" => {
+            "on" => self.jlink.set_target_power(true)?,
+            "off" => self.jlink.set_target_power(false)?,
+            _ => {
                 self.jlink.set_target_power(false)?;
                 thread::sleep(Duration::from_millis(500));
                 self.jlink.set_target_power(true)?;
-                self.store.push("SYS".into(), None, None, "J-Link 5V 供电已重启上电 (500ms)".into(), true);
             }
-            _ => return Err(format!("不支持的电源动作 `{action}`（支持 on / off / cycle）")),
         }
         Ok(json!({ "ok": true, "action": act }))
     }
@@ -2665,6 +3317,8 @@ impl Daemon {
             "probes": probes,
             "probes_error": probes_error,
             "environment": env,
+            "job": progress::current(),
+            "exe_path": std::env::current_exe().ok().map(|p| p.display().to_string()),
         })
     }
 }
@@ -2738,6 +3392,7 @@ fn pump_jlink_events(daemon: Arc<Daemon>, rx: mpsc::Receiver<JLinkEvent>) {
                 }
                 daemon.store.push("SYS".into(), None, None, text, true);
             }
+            Ok(JLinkEvent::CoreReset) => daemon.store.note_core_reset(),
             Ok(JLinkEvent::ChannelsChanged { up, .. }) => {
                 let valid_ids: Vec<u32> = up.iter().map(|c| c.index).collect();
                 framers.retain(|(src, id), _| src != "RTT" || valid_ids.contains(id));
@@ -3038,13 +3693,13 @@ fn route_http(
         ("POST", "/api/snapshot") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let tail = v["tail"].as_u64().unwrap_or(50) as usize;
-            json_ok(daemon.snapshot(tail))
+            json_ok(daemon.snapshot(tail, v["diagnose"].as_bool().unwrap_or(true)))
         }
         ("GET", "/api/wait") => {
-            let after = params
-                .get("after")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
+            let after = daemon.store.resolve_after(
+                params.get("after").and_then(|s| s.parse::<u64>().ok()),
+                params.get("session").map(String::as_str),
+            );
             let pattern = params.get("pattern").cloned().unwrap_or_default();
             if pattern.is_empty() {
                 return json_err("400 Bad Request", "pattern 参数不能为空");
@@ -3060,7 +3715,10 @@ fn route_http(
                 .store
                 .wait_for_match(after, &pattern, use_regex, source, epoch, timeout_ms)
             {
-                Ok(v) => json_ok(v),
+                Ok(mut v) => {
+                    v["after"] = json!(after);
+                    json_ok(v)
+                }
                 Err(e) => json_err("400 Bad Request", e),
             }
         }
@@ -3119,9 +3777,9 @@ fn route_http(
             json_ok(json!({ "path": daemon.config_path.display().to_string(), "config": cfg }))
         }
         ("POST", "/api/config") => match parse_json_body::<AppConfig>(body) {
-            Ok(cfg) => match daemon.save_settings(|current| *current = cfg) {
+            Ok(cfg) => match daemon.replace_settings(cfg) {
                 Ok((path, clean)) => json_ok(json!({ "ok": true, "path": path.display().to_string(), "config": clean })),
-                Err(e) => json_err("500 Internal Server Error", format!("保存配置失败：{e}")),
+                Err(e) => json_err("400 Bad Request", e),
             },
             Err(e) => json_err("400 Bad Request", e),
         },
@@ -3235,7 +3893,7 @@ fn route_http(
             let mode = v["mode"].as_str().unwrap_or("normal");
             if mode.eq_ignore_ascii_case("uart_rts") {
                 let ms = v["ms"].as_u64().unwrap_or(100);
-                match daemon.uart.pulse_reset(ms) {
+                match daemon.uart_rts_reset(ms) {
                     Ok(()) => json_ok(json!({ "ok": true, "mode": "uart_rts" })),
                     Err(e) => json_err("400 Bad Request", e),
                 }
@@ -3346,7 +4004,7 @@ fn route_http(
         ("POST", "/api/var/write") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let name = v["name"].as_str().unwrap_or("");
-            let kind = v["type"].as_str().unwrap_or("u32");
+            let kind = v["type"].as_str();
             let value_str = v["value"].as_str().map(str::to_owned).unwrap_or_else(|| v["value"].to_string());
             match daemon.write_variable(name, kind, &value_str) {
                 Ok(res) => json_ok(res),
@@ -3363,7 +4021,12 @@ fn route_http(
         ("POST", "/api/svd/read") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let periph = v["peripheral"].as_str().unwrap_or("");
-            match daemon.read_svd_peripheral(v["svd_path"].as_str(), periph, v["register"].as_str()) {
+            match daemon.read_svd_peripheral(
+                v["svd_path"].as_str(),
+                periph,
+                v["register"].as_str(),
+                v["include_side_effects"].as_bool().unwrap_or(false),
+            ) {
                 Ok(res) => json_ok(res),
                 Err(e) => json_err("400 Bad Request", e),
             }
@@ -3385,30 +4048,32 @@ fn route_http(
                     }
                 }
                 "clear" => {
-                    if daemon.use_probe_rs_active() {
-                        let addr_res = v["symbol"]
-                            .as_str()
-                            .or(v["address"].as_str())
-                            .map(|t| daemon.resolve_address_or_symbol(t, None))
-                            .unwrap_or_else(|| {
-                                v["handle"]
-                                    .as_i64()
-                                    .map(|h| Ok(h as u32))
-                                    .unwrap_or(Err("probe-rs 清除断点需传入 address/symbol 或 handle".into()))
-                            });
-                        match addr_res.and_then(|a| daemon.probe_rs.clear_breakpoint(a)) {
-                            Ok(()) => json_ok(json!({ "ok": true, "cleared": 1 })),
-                            Err(e) => json_err("400 Bad Request", e),
+                    let by_target = v["symbol"]
+                        .as_str()
+                        .or(v["address"].as_str())
+                        .map(|t| daemon.resolve_address_or_symbol(t, None))
+                        .transpose();
+                    let handle = v["handle"].as_i64().map(|h| h as i32);
+                    let cleared = by_target.and_then(|addr| {
+                        let handle = match addr {
+                            None => handle,
+                            Some(addr) => {
+                                let bp = daemon.list_breakpoints()?.into_iter().find(|b| b.addr_u32 == addr);
+                                Some(bp.ok_or_else(|| format!("0x{addr:08X} 处没有断点"))?.handle)
+                            }
+                        };
+                        if daemon.use_probe_rs_active() {
+                            daemon.probe_rs.clear_breakpoint(handle)
+                        } else {
+                            daemon.jlink.clear_breakpoint(handle)
                         }
-                    } else {
-                        let handle = v["handle"].as_i64().map(|h| h as i32);
-                        match daemon.jlink.clear_breakpoint(handle) {
-                            Ok(cleared) => json_ok(json!({ "ok": true, "cleared": cleared })),
-                            Err(e) => json_err("400 Bad Request", e),
-                        }
+                    });
+                    match cleared {
+                        Ok(cleared) => json_ok(json!({ "ok": true, "cleared": cleared })),
+                        Err(e) => json_err("400 Bad Request", e),
                     }
                 }
-                _ => match daemon.jlink.list_breakpoints() {
+                _ => match daemon.list_breakpoints() {
                     Ok(bps) => json_ok(json!({ "breakpoints": bps })),
                     Err(e) => json_err("400 Bad Request", e),
                 },
@@ -3423,7 +4088,13 @@ fn route_http(
                     let size = v["size"].as_u64().unwrap_or(4) as u32;
                     match daemon
                         .resolve_address_or_symbol(target, None)
-                        .and_then(|addr| daemon.jlink.set_watchpoint(addr, access, size))
+                        .and_then(|addr| {
+                            if daemon.use_probe_rs_active() {
+                                daemon.probe_rs.set_watchpoint(addr, access, size)
+                            } else {
+                                daemon.jlink.set_watchpoint(addr, access, size)
+                            }
+                        })
                     {
                         Ok(wp) => json_ok(json!({ "ok": true, "watchpoint": wp })),
                         Err(e) => json_err("400 Bad Request", e),
@@ -3431,12 +4102,21 @@ fn route_http(
                 }
                 "clear" => {
                     let slot = v["slot"].as_u64().map(|s| s as u32);
-                    match daemon.jlink.clear_watchpoint(slot) {
+                    let res = if daemon.use_probe_rs_active() {
+                        daemon.probe_rs.clear_watchpoint(slot)
+                    } else {
+                        daemon.jlink.clear_watchpoint(slot)
+                    };
+                    match res {
                         Ok(cleared) => json_ok(json!({ "ok": true, "cleared": cleared })),
                         Err(e) => json_err("400 Bad Request", e),
                     }
                 }
-                _ => match daemon.jlink.list_watchpoints() {
+                _ => match if daemon.use_probe_rs_active() {
+                    daemon.probe_rs.list_watchpoints()
+                } else {
+                    daemon.jlink.list_watchpoints()
+                } {
                     Ok(wps) => json_ok(json!({ "watchpoints": wps })),
                     Err(e) => json_err("400 Bad Request", e),
                 },
@@ -3482,6 +4162,9 @@ fn route_http(
         }
         ("POST", "/api/swo") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            if daemon.use_probe_rs_active() {
+                return json_err("400 Bad Request", "SWO 采集目前仅支持 J-Link；ST-Link / CMSIS-DAP 请使用 RTT 或串口日志");
+            }
             match v["action"].as_str().unwrap_or("start") {
                 "stop" => {
                     let mask = v["port_mask"].as_u64().unwrap_or(0) as u32;
@@ -4003,11 +4686,20 @@ mod tests {
         assert_eq!(diff["count_b"], 2);
         assert!(!diff["added_in_b"].as_array().unwrap().is_empty());
 
-        // Trigger 4 rapid epoch bumps -> reset loop alert
-        for n in 2..=5 {
+        // 上位机连续复位/烧录是正常调试动作，不算重启循环。
+        for n in 2..=8 {
             store.push("SYS".into(), None, None, format!("reset #{n}"), true);
+            store.push("RTT".into(), Some(0), None, format!("Booting app v1.{n}"), false);
+        }
+        assert_eq!(store.meta()["reset_loop_detected"], false);
+        assert_eq!(store.meta()["device_reset_count"], 0);
+        // 没有上位机动作却反复出现启动横幅，才是设备在自行重启。
+        for n in 0..3 {
+            store.push("RTT".into(), Some(0), None, format!("Booting app v1.{n}"), false);
         }
         assert_eq!(store.meta()["reset_loop_detected"], true);
+        assert!(store.meta()["device_reset_count"].as_u64().unwrap() >= 1);
+        store.push("RTT".into(), Some(0), None, "tail".into(), false);
 
         let tail_page = store.query_page(&LogQuery {
             tail: Some(2),
@@ -4098,5 +4790,315 @@ mod tests {
         assert_eq!(replay_uart["rows"].as_array().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_store(tag: &str) -> (PathBuf, SessionStore) {
+        let dir = std::env::temp_dir().join(format!("probedock-{tag}-{}-{}", std::process::id(), now_ms()));
+        let store = SessionStore::new(dir.clone(), tag).unwrap();
+        (dir, store)
+    }
+
+    fn rtt(store: &SessionStore, text: &str) -> Row {
+        store.push("RTT".into(), Some(0), None, text.into(), false)
+    }
+
+    #[test]
+    fn assertions_default_to_logs_after_latest_host_action() {
+        let (dir, store) = temp_store("anchor");
+        rtt(&store, "self-test PASS");
+        store.mark_action(); // 发送命令 / 复位 / 烧录之前
+        let after = store.resolve_after(None, None);
+        store.push_with_direction("SYS".into(), Some("tx".into()), Some(0), None, "TX RTT#0: PASS?".into(), false);
+        let pats = ["PASS".to_owned()];
+        let stale = store.expect_logs(&pats, &[], after, false, None, None, 60).unwrap();
+        assert_eq!(stale["timed_out"], true, "旧日志和自己发送的内容都不能算通过: {stale}");
+        let fresh = rtt(&store, "self-test PASS");
+        let hit = store.expect_logs(&pats, &[], after, false, None, None, 60).unwrap();
+        assert_eq!(hit["matched_row"]["id"], fresh.id);
+        assert_eq!(store.wait_for_match(after, "PASS", false, None, None, 60).unwrap()["matched_row"]["id"], fresh.id);
+        // 显式游标优先；来自旧会话的游标在新会话中从头匹配。
+        assert_eq!(store.resolve_after(Some(0), None), 0);
+        assert_eq!(store.resolve_after(Some(99), Some("old-session")), 0);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detects_device_resets_from_core_flag_and_custom_banner() {
+        let (dir, store) = temp_store("devreset");
+        assert!(store.set_boot_banner(Some("(")).is_err());
+        store.set_boot_banner(Some("^ACME FW")).unwrap();
+        rtt(&store, "ACME FW 1.0");
+        rtt(&store, "Booting is ignored by custom rule");
+        rtt(&store, "Booting is ignored by custom rule");
+        assert_eq!(store.meta()["device_reset_count"], 0);
+        rtt(&store, "ACME FW 1.0");
+        store.note_core_reset(); // 同一次重启的第二个信号
+        assert_eq!(store.meta()["device_reset_count"], 1);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_index_paging_and_analysis_cover_whole_recording() {
+        let (dir, store) = temp_store("index");
+        let total = RETAIN + 1500;
+        for i in 1..=total {
+            rtt(&store, &format!("第 {i} 行"));
+        }
+        let (mut after, mut seen) = (0u64, 0u64);
+        while seen < total as u64 {
+            let page = store.query_page(&LogQuery { after, limit: 700, ..Default::default() });
+            for row in page["rows"].as_array().unwrap() {
+                seen += 1;
+                assert_eq!(row["id"], seen);
+            }
+            after = seen;
+        }
+        for cursor in [0u64, 255, 256, 257, 1400] {
+            let hit = store.wait_for_match(cursor, "行", false, None, None, 60).unwrap();
+            assert_eq!(hit["matched_row"]["id"], cursor + 1);
+        }
+        let rows = store.collect_rows_for_analysis(None, None, 5000);
+        assert_eq!((rows.len(), rows[0].id), (5000, total as u64 - 4999));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn summary_reports_true_template_total_and_truncation() {
+        let (dir, store) = temp_store("tpl");
+        for i in 0u8..60 {
+            let word: String = [b'a' + i / 26, b'a' + i % 26].iter().map(|b| *b as char).collect();
+            rtt(&store, &format!("module {word} ready"));
+        }
+        let sum = store.summarize_logs(None, None, 1000);
+        assert_eq!(sum["unique_templates"], 60);
+        assert_eq!(sum["templates_truncated"], true);
+        assert_eq!(sum["top_templates"].as_array().unwrap().len(), 40);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recordings_limit_removes_oldest_but_never_active_file() {
+        let (dir, store) = temp_store("limit");
+        rtt(&store, "current");
+        for (i, name) in ["old.jsonl", "mid.jsonl"].iter().enumerate() {
+            fs::write(dir.join(name), vec![b'x'; 900 * 1024]).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(7200 - i as u64 * 3600);
+            File::options().write(true).open(dir.join(name)).unwrap().set_modified(when).unwrap();
+        }
+        fs::write(dir.join("note.txt"), "keep").unwrap();
+        assert!(store.enforce_recordings_limit(0).is_none());
+        assert!(dir.join("old.jsonl").is_file(), "默认不删除任何录制");
+        assert!(store.enforce_recordings_limit(1).unwrap().contains("1 个"));
+        assert!(!dir.join("old.jsonl").exists());
+        assert!(dir.join("mid.jsonl").is_file() && dir.join("note.txt").is_file());
+        assert!(Path::new(store.meta()["file"].as_str().unwrap()).is_file());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_write_failure_is_reported_once_and_kept_in_status() {
+        let (dir, store) = temp_store("werr");
+        rtt(&store, "ok");
+        // 用只读句柄替换写入端，模拟磁盘故障。
+        let path = PathBuf::from(store.meta()["file"].as_str().unwrap());
+        store.flush_writer();
+        *store.writer.lock().unwrap() = BufWriter::new(File::open(&path).unwrap());
+        rtt(&store, "lost");
+        store.flush_writer();
+        rtt(&store, "lost again");
+        store.flush_writer();
+        assert!(!store.meta()["write_error"].is_null());
+        let page = store.query_page(&LogQuery { tail: Some(20), contains: Some("写入磁盘失败".into()), ..Default::default() });
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    const ELF_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cortex_m4.elf");
+
+    fn test_daemon(tag: &str) -> (PathBuf, Arc<Daemon>) {
+        let dir = std::env::temp_dir().join(format!("probedock-{tag}-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let d = Daemon::start(dir.join("rec"), Some(dir.join("config.json")), tag).unwrap();
+        (dir, d)
+    }
+
+    fn cargo_project(dir: &Path, name: &str) -> String {
+        let root = dir.join(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        root.display().to_string()
+    }
+
+    fn built(project: &str, target: &str, fw: &Path, success: bool, finished_ms: u64) -> LastBuild {
+        LastBuild {
+            project_path: project.into(),
+            target_name: target.into(),
+            success,
+            firmware_path: Some(fw.display().to_string()),
+            elf_path: Some(fw.display().to_string()),
+            map_path: None,
+            finished_ms,
+        }
+    }
+
+    #[test]
+    fn flash_never_uses_another_projects_or_failed_builds_firmware() {
+        let (dir, d) = test_daemon("fw");
+        let (a, b) = (cargo_project(&dir, "a"), cargo_project(&dir, "b"));
+        let fw_a = dir.join("a.elf");
+        fs::copy(ELF_FIXTURE, &fw_a).unwrap();
+        {
+            let mut cfg = d.config.lock().unwrap();
+            cfg.project_path = Some(a.clone());
+            cfg.target_name = Some("debug".into());
+            cfg.device = Some("STM32F407ZG".into());
+            cfg.last_build = Some(built(&a, "debug", &fw_a, true, now_ms()));
+        }
+        let cfg = d.config.lock().unwrap().clone();
+        assert_eq!(d.resolve_active_elf_path(&cfg), Some(fw_a.clone()));
+        // 传目录或工程文件都应识别为同一个工程。
+        let manifest = format!("{a}/Cargo.toml");
+        assert_eq!(d.project_artifacts(&cfg, Some(&manifest), None).unwrap().firmware, Some(fw_a.clone()));
+
+        // 换到还没编译过的工程 B：必须报错，不能拿 A 的固件去烧。
+        let flash = |req| d.flash(req).unwrap_err();
+        let err = flash(FlashRequest { project_path: Some(b), ..Default::default() });
+        assert!(err.contains("没有找到当前工程的固件"), "{err}");
+        // 目标名写错不能悄悄换成别的目标。
+        let err = flash(FlashRequest { target_name: Some("relese".into()), ..Default::default() });
+        assert!(err.contains("relese") && err.contains("release"), "{err}");
+
+        // 最近一次编译失败：旧产物拒绝烧录；之后在 IDE 里编译出的新产物可以。
+        d.config.lock().unwrap().last_build = Some(built(&a, "debug", &fw_a, false, now_ms() + 5_000));
+        let err = flash(FlashRequest::default());
+        assert!(err.contains("编译失败") && err.contains("旧固件"), "{err}");
+        d.config.lock().unwrap().last_build = Some(built(&a, "debug", &fw_a, false, 1));
+        assert!(!flash(FlashRequest::default()).contains("旧固件"));
+
+        // 编译或烧录进行中不接受第二个任务。
+        let guard = d.lock_job().unwrap();
+        assert!(flash(FlashRequest::default()).contains("正在"));
+        assert!(d.build(BuildRequest::default()).unwrap_err().contains("正在"));
+        drop(guard);
+        d.disconnect_all();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switching_project_in_build_drops_previous_projects_settings() {
+        let (dir, d) = test_daemon("switch");
+        let work = dir.join("custom");
+        fs::create_dir_all(&work).unwrap();
+        {
+            let mut cfg = d.config.lock().unwrap();
+            cfg.project_path = Some(cargo_project(&dir, "old"));
+            cfg.target_name = Some("debug".into());
+            cfg.rtt_address = Some("0x20001234".into());
+            cfg.svd_path = Some("old.svd".into());
+        }
+        let build = |cmd: String| {
+            d.build(BuildRequest {
+                project_path: Some(work.display().to_string()),
+                toolchain: Some("custom".into()),
+                custom_build_cmd: Some(cmd),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let ok = build(format!("cp '{ELF_FIXTURE}' app.elf"));
+        assert_eq!(ok["success"], true, "{ok}");
+        let cfg = d.config.lock().unwrap().clone();
+        assert!(cfg.rtt_address.is_none() && cfg.svd_path.is_none());
+        assert!(cfg.custom_firmware_path.is_none(), "编译产物不能写进手填固件路径");
+        let last = cfg.last_build.clone().unwrap();
+        assert!(last.success && last.firmware_path.unwrap().ends_with("app.elf"));
+
+        assert_eq!(build("echo 'a.c:1:1: error: boom'; exit 1".into())["success"], false);
+        let last = d.config.lock().unwrap().last_build.clone().unwrap();
+        assert!(!last.success && last.elf_path.is_some(), "失败后仍保留旧符号供诊断");
+        assert_eq!(build("cp app.elf app2.elf; mv app2.elf app.elf".into())["success"], true);
+        let err = d.build(BuildRequest { toolchain: Some("custom".into()), custom_build_cmd: Some(" ".into()), ..Default::default() });
+        assert!(err.is_err());
+        assert!(!d.config.lock().unwrap().last_build.as_ref().unwrap().success, "编译器没启动也要记为失败");
+        // 界面提交的整份配置不能覆盖守护进程维护的编译记录。
+        d.replace_settings(AppConfig::default()).unwrap();
+        assert!(d.config.lock().unwrap().last_build.is_some());
+        assert!(d.replace_settings(AppConfig { boot_banner_regex: Some("(".into()), ..Default::default() }).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn variable_encoding_infers_type_and_rejects_size_mismatch() {
+        let enc = |k: Option<&str>, v: &str, n: u64| encode_variable(k, v, n);
+        assert_eq!(enc(None, "1", 1).unwrap(), (vec![1], 1));
+        assert_eq!(enc(None, "0x1234", 2).unwrap(), (vec![0x34, 0x12], 2));
+        assert_eq!(enc(None, "1.5", 4).unwrap(), (1.5f32.to_le_bytes().to_vec(), 4));
+        assert_eq!(enc(Some("i16"), "-2", 2).unwrap(), (vec![0xFE, 0xFF], 2));
+        assert_eq!(enc(Some("u64"), "1", 8).unwrap().0.len(), 8);
+        // 旧行为：u8 变量默认按 4 字节写，会改写后面 3 个字节。
+        assert!(enc(Some("u32"), "1", 1).unwrap_err().contains("1 字节"));
+        assert!(enc(None, "1", 12).is_err());
+        assert!(enc(None, "1", 0).is_err());
+        assert!(enc(None, "256", 1).is_err());
+        assert!(enc(Some("i8"), "200", 1).is_err());
+        assert!(enc(Some("hex"), "AA BB", 1).is_err());
+        assert_eq!(enc(Some("hex"), "AA BB", 4).unwrap(), (vec![0xAA, 0xBB], 0));
+    }
+
+    #[test]
+    fn realtime_protection_suppresses_automatic_halts() {
+        let (dir, d) = test_daemon("rt");
+        d.config.lock().unwrap().no_auto_halt = true;
+        let req = || ExpectRequest { pattern: Some("never".into()), timeout_ms: Some(50), ..Default::default() };
+        let res = d.expect_logs(req()).unwrap();
+        assert_eq!(res["timed_out"], true);
+        assert!(res["diagnosis_skipped"].is_string() && res["hang_probe"].is_null());
+        assert!(d.snapshot(10, true)["diagnosis_skipped"].is_string());
+        d.config.lock().unwrap().no_auto_halt = false;
+        assert!(d.expect_logs(req()).unwrap()["diagnosis_skipped"].is_null());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn power_script_receives_action_and_starts_new_epoch() {
+        let (dir, d) = test_daemon("power");
+        d.config.lock().unwrap().power_cycle_cmd = Some("echo {action}-$PROBEDOCK_POWER_ACTION".into());
+        let before = d.store.epoch();
+        let res = d.target_power("cycle").unwrap();
+        assert_eq!(res["stdout"].as_str().unwrap().trim(), "cycle-cycle");
+        assert_eq!(d.store.epoch(), before + 1);
+        d.target_power("off").unwrap();
+        assert_eq!(d.store.epoch(), before + 1);
+        assert!(d.target_power("explode").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn connect_never_persists_one_shot_rtt_address() {
+        let (dir, d) = test_daemon("rtt");
+        let connect = || {
+            // 没有硬件，连接必然失败，但配置持久化逻辑仍会执行。
+            let _ = d.connect(ConnectRequest {
+                rtt_mode: Some("direct".into()),
+                device: Some("STM32F407ZG".into()),
+                rtt_address: Some("0x20000800".into()),
+                ..Default::default()
+            });
+            d.config.lock().unwrap().clone()
+        };
+        let cfg = connect();
+        assert_eq!((cfg.device.as_deref(), cfg.rtt_address.as_deref()), (Some("STM32F407ZG"), None));
+        d.replace_settings(AppConfig { rtt_address: Some("0x20000400".into()), ..cfg }).unwrap();
+        let cfg = connect();
+        assert_eq!(cfg.rtt_address.as_deref(), Some("0x20000400"));
+        let _ = fs::remove_dir_all(dir);
     }
 }

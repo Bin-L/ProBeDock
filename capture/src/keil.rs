@@ -69,6 +69,8 @@ pub struct BuildResult {
     pub hex_path: Option<String>,
     pub map_path: Option<String>,
     pub firmware_path: Option<String>,
+    /// 编译通过但无法唯一确定产物时，说明原因与处理办法。
+    pub artifact_note: Option<String>,
     pub rtt_address: Option<String>,
     pub flash_limit_bytes: Option<u64>,
     pub ram_limit_bytes: Option<u64>,
@@ -94,6 +96,18 @@ fn resolve_rel_dir(base: &Path, raw: &str) -> PathBuf {
 
 pub fn normalize_jlink_device(keil_device: &str) -> String {
     keil_device.trim().to_owned()
+}
+
+/// .hex 总是在 .axf/.elf 之后生成；若它更旧，说明是关闭 HEX 输出后遗留的旧固件，不能再用。
+pub(crate) fn hex_is_current(hex: &Path, elf: &Path) -> bool {
+    if !hex.is_file() {
+        return false;
+    }
+    let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (mtime(hex), mtime(elf)) {
+        (Some(h), Some(e)) => h + Duration::from_secs(2) >= e,
+        _ => true,
+    }
 }
 
 pub(crate) fn clean_canonical_path(path: PathBuf) -> PathBuf {
@@ -181,7 +195,7 @@ pub fn inspect_uvprojx(project_path: &Path) -> Result<KeilProjectInfo, String> {
             listing_path: list_dir.display().to_string(),
             create_hex_file,
             axf_exists: axf.is_file(),
-            hex_exists: hex.is_file(),
+            hex_exists: hex_is_current(&hex, &axf),
             axf_path: axf.display().to_string(),
             hex_path: hex.display().to_string(),
             map_path: map.display().to_string(),
@@ -436,7 +450,7 @@ pub fn build_uvprojx(
     let map_p = PathBuf::from(&selected.map_path);
 
     let axf_opt = axf_p.is_file().then(|| selected.axf_path.clone());
-    let hex_opt = hex_p.is_file().then(|| selected.hex_path.clone());
+    let hex_opt = hex_is_current(&hex_p, &axf_p).then(|| selected.hex_path.clone());
     let map_opt = map_p.is_file().then(|| selected.map_path.clone());
     let firmware_path = hex_opt.clone().or_else(|| axf_opt.clone());
     let rtt_addr = resolve_rtt_address(
@@ -476,6 +490,7 @@ pub fn build_uvprojx(
         hex_path: hex_opt,
         map_path: map_opt,
         firmware_path,
+        artifact_note: None,
         rtt_address: rtt_addr,
         flash_limit_bytes: selected.flash_limit_bytes,
         ram_limit_bytes: selected.ram_limit_bytes,

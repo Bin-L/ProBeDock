@@ -112,7 +112,7 @@ fn tools_schema() -> Value {
                         "serial_number": {"type": "integer", "minimum": 1, "description": "Optional J-Link USB serial number when multiple probes are attached."},
                         "interface": {"type": "string", "enum": ["SWD", "JTAG"]},
                         "speed_khz": {"type": "integer", "minimum": 5, "maximum": 50000},
-                        "rtt_address": {"type": "string", "description": "Optional explicit _SEGGER_RTT RAM address (e.g. 0x20000400)."},
+                        "rtt_address": {"type": "string", "description": "Optional explicit _SEGGER_RTT RAM address (e.g. 0x20000400), used for this connection only."},
                         "rtt_telnet_port": {"type": "integer", "minimum": 1, "maximum": 65535},
                         "jlink_dir": {"type": "string", "description": "Optional directory containing JLink_x64.dll."},
                         "uart_port": {"type": "string", "description": "Windows COM port name (e.g. COM3)."},
@@ -134,13 +134,13 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "build_firmware",
-                "description": "Build Keil (.uvprojx/.uvmpw), CMake/Ninja, CMSIS-Toolbox cbuild, IAR iarbuild, Rust Cargo, or custom command firmware, returning structured errors/warnings and ELF/HEX/MAP paths.",
+                "description": "Build Keil (.uvprojx/.uvmpw), CMake/Ninja, CMSIS-Toolbox cbuild, IAR iarbuild, Rust Cargo, or custom command firmware, returning structured errors/warnings and ELF/HEX/MAP paths. If the build succeeds but the output cannot be determined uniquely, firmware_path is null and artifact_note explains what to specify.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "project_path": {"type": "string", "description": "Path to project file or directory (uses saved project_path if omitted)."},
                         "toolchain": {"type": "string", "enum": ["auto", "keil", "keil_uvmpw", "cmake", "cbuild", "iar", "cargo", "custom"]},
-                        "target_name": {"type": "string", "description": "Optional target / CMake preset / Cargo profile / IAR config name."},
+                        "target_name": {"type": "string", "description": "Optional target / CMake preset / Cargo profile / IAR config name. For CMake with several executables use 'preset::target' (or just the executable target name)."},
                         "uv4_path": {"type": "string", "description": "Optional custom UV4.exe path."},
                         "custom_build_cmd": {"type": "string", "description": "Optional shell build command for toolchain='custom'."},
                         "rebuild": {"type": "boolean", "description": "Full clean rebuild instead of incremental build."},
@@ -151,7 +151,7 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "flash_and_run",
-                "description": "Flash firmware (.hex/.axf/.elf/.bin) via J-Link DLL or probe-rs, resolve _SEGGER_RTT address automatically, mark a new log epoch, reset & run, and attach RTT.",
+                "description": "Flash firmware (.hex/.axf/.elf/.bin) via J-Link DLL or probe-rs, resolve _SEGGER_RTT address automatically, mark a new log epoch, reset & run, and attach RTT. Reconnects if the requested probe/device/interface differs from the active connection; refuses to flash stale output after a failed build; skips erase/program only when flash readback matches the same file. Large firmware may take minutes; progress is in get_status.job.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -169,7 +169,9 @@ fn tools_schema() -> Value {
                         "interface": {"type": "string", "enum": ["SWD", "JTAG"]},
                         "speed_khz": {"type": "integer", "minimum": 5, "maximum": 50000},
                         "jlink_dir": {"type": "string"},
-                        "force": {"type": "boolean", "description": "Force erase/program even if SHA-256 matches the last flashed firmware."}
+                        "force": {"type": "boolean", "description": "Force erase/program even if the target already contains this firmware."},
+                        "unlock_protection": {"type": "boolean", "description": "STM32/GD32: if the chip is read-protected (RDP Level 1 / GD32 low protection), remove protection first. THIS MASS-ERASES THE WHOLE CHIP, including stored user data. Defaults to the saved setting; ask the user before enabling."},
+                        "lock_after": {"type": "boolean", "description": "STM32/GD32: set read protection Level 1 after programming and readback verification (never Level 2). The probe is then disconnected, the target needs a power cycle to run, and RTT/diagnosis stop working until unlocked. Defaults to the saved setting."}
                     },
                     "additionalProperties": false
                 }
@@ -181,7 +183,7 @@ fn tools_schema() -> Value {
                     "type": "object",
                     "properties": {
                         "action": {"type": "string", "enum": ["reset", "reset_halt", "halt", "go", "uart_rts_reset"]},
-                        "reset_mode": {"type": "string", "enum": ["normal", "core", "pin"], "description": "Optional J-Link reset method for reset / reset_halt."},
+                        "reset_mode": {"type": "string", "enum": ["normal", "core", "pin"], "description": "Optional reset method for reset / reset_halt. core and pin are J-Link only."},
                         "ms": {"type": "integer", "minimum": 10, "maximum": 1000}
                     },
                     "required": ["action"],
@@ -226,13 +228,14 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "wait_for_log",
-                "description": "Wait up to timeout_ms for a new log row after cursor matching pattern (substring or regex). Returns immediately upon match or returns recent_rows on timeout.",
+                "description": "Wait up to timeout_ms for a new log row after cursor matching pattern (substring or regex). By default only output after the latest host action counts; text sent by the host never matches. Returns immediately upon match or returns recent_rows on timeout.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "pattern": {"type": "string"},
                         "regex": {"type": "boolean", "description": "Interpret pattern as regex (default false)."},
-                        "after": {"type": "integer", "minimum": 0},
+                        "after": {"type": "integer", "minimum": 0, "description": "Only match rows with id greater than this. Default: rows after the latest host action (send_input, reset, flash, power, connect, mark_session), so output of a previous run never matches. Pass 0 to search the whole session."},
+                        "session": {"type": "string", "description": "Session the cursor in after belongs to; if the session has rotated, matching starts at the new session's first row."},
                         "source": {"type": "string", "enum": ["ALL", "RTT", "UART", "SWO", "SYS"]},
                         "epoch": {"type": "integer", "minimum": 1},
                         "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 120000}
@@ -243,7 +246,7 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "expect_logs",
-                "description": "Hardware-in-the-loop log assertion: waits for an ordered sequence of expected patterns, aborts immediately if any fail_pattern occurs (e.g. HardFault/ASSERT), and probes CPU PC/fault state automatically on timeout.",
+                "description": "Hardware-in-the-loop log assertion: waits for an ordered sequence of expected patterns, aborts immediately if any fail_pattern occurs (e.g. HardFault/ASSERT), and probes CPU PC/fault state automatically on timeout (this briefly halts the CPU). By default only output after the latest host action counts.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -251,11 +254,12 @@ fn tools_schema() -> Value {
                         "patterns": {"type": "array", "items": {"type": "string"}, "description": "Ordered sequence of expected log patterns."},
                         "fail_patterns": {"type": "array", "items": {"type": "string"}, "description": "Patterns that abort immediately with failed=true (e.g. ['HardFault', 'ERROR'])."},
                         "regex": {"type": "boolean"},
-                        "after": {"type": "integer", "minimum": 0},
+                        "after": {"type": "integer", "minimum": 0, "description": "Only match rows with id greater than this. Default: rows after the latest host action (send_input, reset, flash, power, connect, mark_session), so output of a previous run never matches. Pass 0 to search the whole session."},
+                        "session": {"type": "string", "description": "Session the cursor in after belongs to; if the session has rotated, matching starts at the new session's first row."},
                         "source": {"type": "string", "enum": ["ALL", "RTT", "UART", "SWO", "SYS"]},
                         "epoch": {"type": "integer", "minimum": 1},
                         "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 120000},
-                        "on_timeout_diagnose": {"type": "boolean", "description": "Sample CPU PC & run fault diagnosis if timed out (default true)."}
+                        "on_timeout_diagnose": {"type": "boolean", "description": "Sample CPU PC & run fault diagnosis if timed out (default true). Halts the CPU briefly: set false for motor/power targets. Ignored when real-time target protection is enabled in settings."}
                     },
                     "additionalProperties": false
                 }
@@ -298,7 +302,8 @@ fn tools_schema() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "tail": {"type": "integer", "minimum": 10, "maximum": 200}
+                        "tail": {"type": "integer", "minimum": 10, "maximum": 200},
+                        "diagnose": {"type": "boolean", "description": "Include CPU diagnosis, which briefly halts the target (default true)."}
                     },
                     "additionalProperties": false
                 }
@@ -376,7 +381,7 @@ fn tools_schema() -> Value {
                     "type": "object",
                     "properties": {
                         "name": {"type": "string"},
-                        "type": {"type": "string", "enum": ["u8", "i8", "u16", "i16", "u32", "i32", "f32", "bytes"]},
+                        "type": {"type": "string", "enum": ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64", "bytes"]},
                         "size": {"type": "integer", "minimum": 1, "maximum": 256}
                     },
                     "required": ["name"],
@@ -385,12 +390,12 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "write_variable",
-                "description": "Modify a global/static C variable live in target RAM by symbol name.",
+                "description": "Modify a global/static C variable live in target RAM by exact symbol name. Rejected if the type width differs from the symbol size; use write_memory for struct members or array elements.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "name": {"type": "string"},
-                        "type": {"type": "string", "enum": ["u8", "i8", "u16", "i16", "u32", "i32", "f32", "hex"]},
+                        "type": {"type": "string", "enum": ["bool", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64", "hex"], "description": "Inferred from the symbol size if omitted."},
                         "value": {"type": "string"}
                     },
                     "required": ["name", "value"],
@@ -411,12 +416,13 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "read_peripheral",
-                "description": "Read MCU peripheral register(s) live via J-Link and decode every SVD bitfield.",
+                "description": "Read MCU peripheral register(s) live via J-Link and decode every SVD bitfield. Reading a whole peripheral skips registers whose read has side effects (DR, FIFO, read-to-clear) and lists them under skipped.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "peripheral": {"type": "string", "description": "Peripheral name (e.g. RCC, USART1, TIM2, GPIOA)."},
-                        "register": {"type": "string", "description": "Optional single register name (e.g. CSR, CR1)."},
+                        "register": {"type": "string", "description": "Optional single register name (e.g. CSR, CR1). An explicitly named register is always read."},
+                        "include_side_effects": {"type": "boolean", "description": "Also read registers with read side effects (default false)."},
                         "svd_path": {"type": "string"}
                     },
                     "required": ["peripheral"],
@@ -473,7 +479,7 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "swo_control",
-                "description": "Enable or disable Cortex-M SWO/ITM stimulus port tracing over SWO pin into 'SWO' log stream.",
+                "description": "Enable or disable Cortex-M SWO/ITM stimulus port tracing over SWO pin into 'SWO' log stream (J-Link only).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -488,7 +494,7 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "target_power",
-                "description": "Control J-Link pin-19 5V target power supply or configured external power cycle hook.",
+                "description": "Control J-Link pin-19 5V target power supply or the configured external power script (receives on/off/cycle via {action} or PROBEDOCK_POWER_ACTION). probe-rs probes need the script.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -604,7 +610,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 .clamp(10, 600);
             http_request("POST", "/api/build", Some(args), Duration::from_secs(secs + 10))
         }
-        "flash_and_run" => http_request("POST", "/api/flash", Some(args), Duration::from_secs(60)),
+        "flash_and_run" => http_request("POST", "/api/flash", Some(args), Duration::from_secs(300)),
         "target_control" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             let reset_mode = args.get("reset_mode").and_then(Value::as_str);
@@ -714,10 +720,15 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 .unwrap_or(10_000)
                 .clamp(50, 120_000);
             let mut qs = format!(
-                "/api/wait?pattern={}&timeout_ms={timeout_ms}&after={}",
-                percent_encode(pattern),
-                args.get("after").and_then(Value::as_u64).unwrap_or(0)
+                "/api/wait?pattern={}&timeout_ms={timeout_ms}",
+                percent_encode(pattern)
             );
+            if let Some(after) = args.get("after").and_then(Value::as_u64) {
+                qs.push_str(&format!("&after={after}"));
+            }
+            if let Some(session) = args.get("session").and_then(Value::as_str) {
+                qs.push_str(&format!("&session={}", percent_encode(session)));
+            }
             if args.get("regex").and_then(Value::as_bool) == Some(true) {
                 qs.push_str("&regex=1");
             }
@@ -751,7 +762,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
             http_request("POST", "/api/debug/wait_halt", Some(args), Duration::from_millis(ms + 5000))
         }
         "swo_control" => http_request("POST", "/api/swo", Some(args), Duration::from_secs(10)),
-        "target_power" => http_request("POST", "/api/target/power", Some(args), Duration::from_secs(10)),
+        "target_power" => http_request("POST", "/api/target/power", Some(args), Duration::from_secs(60)),
         "set_framing" => http_request("POST", "/api/framing", Some(args), Duration::from_secs(5)),
         "list_sessions" => http_request("GET", "/api/sessions", None, Duration::from_secs(5)),
         "read_session_file" => {

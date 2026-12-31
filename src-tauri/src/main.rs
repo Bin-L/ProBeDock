@@ -298,7 +298,7 @@ async fn build_firmware(app: tauri::AppHandle, params: Value) -> Result<Value, S
 async fn flash_and_run(app: tauri::AppHandle, params: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
-        trace_capture::http_request("POST", "/api/flash", Some(&params), Duration::from_secs(60))
+        trace_capture::http_request("POST", "/api/flash", Some(&params), Duration::from_secs(300))
             .map_err(|e| e.to_string())
     })
     .await
@@ -448,7 +448,7 @@ async fn target_power(app: tauri::AppHandle, action: String) -> Result<Value, St
             "POST",
             "/api/target/power",
             Some(&json!({ "action": action })),
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .map_err(|e| e.to_string())
     })

@@ -32,8 +32,8 @@ args = ["--mcp"]
 1. **`get_status`**（可选 `refresh: true`）→ 获取本机探测到的 J-Link DLL、Keil/CMake/CubeCLT 路径、在线 USB 探针与可用 COM 口。
 2. **`inspect_project`** → 解析工程文件（`.uvprojx` / `.uvmpw` / `CMakeLists.txt` / `*.csolution.yml` / `*.ewp` / `Cargo.toml`）或 `.elf/.axf`，自动提取芯片型号、构建产物与 `_SEGGER_RTT` 地址。
 3. **`connect`** → 建立 `J-Link DLL` / `probe-rs` RTT 直连与/或 `UART COM` 串口采集（支持文本行与 Raw HEX）。
-4. **`build_firmware`** + **`flash_and_run`** → 编译并校对 SHA-256 烧录（同固件跳过擦写直接复位），自动递增 **Epoch** 并重新挂载 RTT。
-5. **`send_input`** + **`expect_logs`** / **`wait_for_log`** → 下发交互命令并等待有序期望日志序列；若命中 `fail_patterns`（如 `HardFault` / `ASSERT`）立即失败返回，超时时默认自动采样一次 CPU 现场。
+4. **`build_firmware`** + **`flash_and_run`** → 编译并烧录（与上次固件相同且回读一致时跳过擦写直接复位；编译失败后拒绝烧录旧产物），自动递增 **Epoch** 并重新挂载 RTT。
+5. **`send_input`** + **`expect_logs`** / **`wait_for_log`** → 下发交互命令并等待有序期望日志序列；若命中 `fail_patterns`（如 `HardFault` / `ASSERT`）立即失败返回，超时时默认自动采样一次 CPU 现场（会短暂暂停 CPU，电机、电源类设备请关闭）。省略 `after` 时只看最近一次上位机动作之后的输出。
 6. **`diagnose_target`** / **`read_peripheral`** / **`read_variable`** → 读取 Cortex-M 核心寄存器、Fault 状态字、栈帧反解、SVD 外设寄存器位域或全局变量符号，定位根因后修改代码进入下一轮验证。
 
 ---
@@ -51,29 +51,29 @@ args = ["--mcp"]
 | :--- | :--- | :--- |
 | `connect` | 连接或重配置 J-Link/probe-rs RTT（直连或 Telnet 19021）及 UART COM 串口 | `rtt_mode`, `probe_backend`, `probe_id`, `device`, `serial_number`, `interface`, `speed_khz`, `rtt_address`, `uart_port`, `uart_baud`, `rtt_framing`, `uart_framing` 等 |
 | `disconnect` | 断开并释放全部 J-Link/probe-rs 与串口句柄 | 无 |
-| `target_control` | 复位、暂停、恢复运行芯片，或通过 UART RTS 脉冲复位 | `action`* (`reset` / `reset_halt` / `halt` / `go` / `uart_rts_reset`), `reset_mode`, `ms` |
-| `target_power` | 控制 J-Link Pin-19 5V 目标供电或配置外部断电重启命令 | `action`* (`on` / `off` / `cycle`) |
-| `swo_control` | 开启/关闭 Cortex-M SWO/ITM Trace 并写入 `SWO` 日志流 | `action`* (`start` / `stop`), `cpu_freq_hz`, `swo_freq_hz`, `port_mask` |
+| `target_control` | 复位、暂停、恢复运行芯片，或通过 UART RTS 脉冲复位。`core` / `pin` 复位仅支持 J-Link | `action`* (`reset` / `reset_halt` / `halt` / `go` / `uart_rts_reset`), `reset_mode`, `ms` |
+| `target_power` | 控制 J-Link Pin-19 5V 目标供电，或执行已配置的外部电源脚本（`{action}` / `PROBEDOCK_POWER_ACTION`）；probe-rs 只能用脚本 | `action`* (`on` / `off` / `cycle`) |
+| `swo_control` | 开启/关闭 Cortex-M SWO/ITM Trace 并写入 `SWO` 日志流（仅 J-Link） | `action`* (`start` / `stop`), `cpu_freq_hz`, `swo_freq_hz`, `port_mask` |
 | `set_framing` | 在线动态切换 RTT 与/或 UART 为 UTF-8 文本行或 Raw HEX 帧 | `rtt_framing`, `uart_framing` (`line` / `raw`) |
 
 ### 三、编译与烧录（2 个）
 | 工具名 | 作用 | 主要参数 |
 | :--- | :--- | :--- |
-| `build_firmware` | 执行固件编译（Keil / CMake / cbuild / IAR / Cargo / custom），返回结构化错误/警告与内存增量 | `project_path`, `toolchain`, `target_name`, `uv4_path`, `custom_build_cmd`, `rebuild`, `timeout_secs` |
-| `flash_and_run` | 烧录 `.hex/.axf/.elf/.bin`，自动解析 RTT 地址、清理旧魔数并等待 Bootloader 跳转初始化后挂载 RTT，推进 Epoch | `firmware_path`, `elf_path`, `map_path`, `base_addr`, `rtt_address`, `device`, `probe_backend`, `force` 等 |
+| `build_firmware` | 执行固件编译（Keil / CMake / cbuild / IAR / Cargo / custom），返回结构化错误/警告与内存增量。CMake 多目标用 `preset::target`；产物不唯一时 `firmware_path` 为 `null`，原因见 `artifact_note` | `project_path`, `toolchain`, `target_name`, `uv4_path`, `custom_build_cmd`, `rebuild`, `timeout_secs` |
+| `flash_and_run` | 烧录 `.hex/.axf/.elf/.bin`，自动解析 RTT 地址、清理旧魔数并等待 Bootloader 跳转初始化后挂载 RTT，推进 Epoch。探针、芯片或接口与当前连接不同会先重连；大固件可能需要几分钟，进度见 `get_status` 的 `job`。`unlock_protection` 解除 STM32 / GD32 读保护（**全片擦除**，应先征得用户同意）；`lock_after` 烧录后加 RDP Level 1 并断开调试器，目标需重新上电；两者省略时采用设置值，结果见 `protection` | `firmware_path`, `elf_path`, `map_path`, `base_addr`, `rtt_address`, `device`, `probe_backend`, `force`, `unlock_protection`, `lock_after` 等 |
 
 ### 四、日志交互、断言与会话管理（10 个）
 | 工具名 | 作用 | 主要参数 |
 | :--- | :--- | :--- |
 | `send_input` | 向 RTT Down 通道或 UART TX 发送文本或 HEX 字节流（写入带 `direction: "tx"` 的交互日志） | `target`* (`rtt` / `uart`), `channel`, `text`, `hex`, `line_ending` |
 | `read_logs` | 按游标正序或尾部读取日志。超出 4000 行内存环时自动回读 JSONL，`compact=1` 带 `[#id UART TX]` 或 `RX` 标签。将 `session` 随游标提交，跨会话时从新会话首条开始。 | `after`, `session`, `limit`, `tail`, `epoch`, `source`, `channel`, `contains`, `raw`, `compact` |
-| `wait_for_log` | 阻塞等待新日志匹配字符串或正则，超时返回最近日志 | `pattern`*, `regex`, `after`, `source`, `epoch`, `timeout_ms` |
-| `expect_logs` | HIL 时序断言：按序等待期望模式（`source="UART"/"RTT"` 仅匹配设备 `RX` 行不误触上位机 `TX` 回显），命中 `fail_patterns` 立刻中止，超时自动抓死机现场 | `pattern`, `patterns`, `fail_patterns`, `regex`, `after`, `source`, `epoch`, `timeout_ms`, `on_timeout_diagnose` |
+| `wait_for_log` | 阻塞等待新日志匹配字符串或正则，超时返回最近日志；默认从最近一次上位机动作之后开始，`after=0` 搜索整个会话 | `pattern`*, `regex`, `after`, `session`, `source`, `epoch`, `timeout_ms` |
+| `expect_logs` | HIL 时序断言：按序等待期望模式（`source="UART"/"RTT"` 仅匹配设备 `RX` 行不误触上位机 `TX` 回显），命中 `fail_patterns` 立刻中止，超时自动抓死机现场；默认起点同 `wait_for_log` | `pattern`, `patterns`, `fail_patterns`, `regex`, `after`, `session`, `source`, `epoch`, `timeout_ms`, `on_timeout_diagnose` |
 | `summarize_logs` | 归一聚类高频重复日志模板，统计报错/警告条数，节省上下文 Token | `epoch`, `source`, `limit` |
 | `compare_epochs` | 对比两个 Epoch 间的日志模板新增/消退与数量变化（适合改代码前后回归） | `epoch_a`*, `epoch_b`*, `source` |
-| `snapshot` | 一次聚合当前连接状态、最新日志摘要、Flash/RAM 统计与在线诊断结论 | `tail` |
+| `snapshot` | 一次聚合当前连接状态、最新日志摘要、Flash/RAM 统计与在线诊断结论（诊断会短暂暂停 CPU，可用 `diagnose: false` 关闭） | `tail`, `diagnose` |
 | `mark_session` | 在日志中手动插入新 Epoch 分隔标记，或切换到全新 `.jsonl` 录制文件 | `tag`, `new_session` |
-| `list_sessions` | 列出recordings 目录中的历史 `.jsonl` 会话录制文件 | 无 |
+| `list_sessions` | 列出 recordings 目录中的历史 `.jsonl` 会话录制文件 | 无 |
 | `read_session_file` | 分页检索历史录制。后续请求将返回的 `next_offset` 作为 `offset`，值为 `null` 时停止。 | `file`*, `offset`, `limit`, `source`, `contains` |
 
 ### 五、内存、符号、SVD 与硬件调试（12 个）
@@ -84,9 +84,9 @@ args = ["--mcp"]
 | `read_memory` | 按地址或 ELF 符号名读取目标 RAM/Flash/外设原始字节 | `address`, `symbol`, `size`, `width` (`0`/`1`/`2`/`4`) |
 | `write_memory` | 按地址或 ELF 符号名向目标写入十六进制字节 | `address`, `symbol`, `hex`*, `width` |
 | `read_variable` | 按符号自动结合尺寸读取全局/静态 C 变量实时数值 | `name`*, `type`, `size` |
-| `write_variable` | 按符号在线修改目标 RAM 中全局/静态变量数值 | `name`*, `type`, `value`* |
+| `write_variable` | 按符号在线修改目标 RAM 中全局/静态变量数值；名称须完全匹配，类型宽度与符号大小不符时拒绝写入 | `name`*, `type`, `value`* |
 | `list_peripherals` | 列出自动发现或指定的 CMSIS-SVD 文件中全部外设与基地址 | `svd_path`, `filter` |
-| `read_peripheral` | 在线读取指定外设/单个寄存器并解码全部 SVD 位域 | `peripheral`*, `register`, `svd_path` |
+| `read_peripheral` | 在线读取指定外设/单个寄存器并解码全部 SVD 位域；整外设读取跳过有读副作用的寄存器（列入 `skipped`），指名读取不受限 | `peripheral`*, `register`, `include_side_effects`, `svd_path` |
 | `debug_breakpoint` | 设置、清除或列出硬件/Flash 断点（支持地址或函数符号名） | `action`* (`set` / `clear` / `list`), `symbol`, `address`, `handle` |
 | `debug_watchpoint` | 设置、清除或列出 Cortex-M DWT 硬件数据观察点 | `action`* (`set` / `clear` / `list`), `symbol`, `address`, `access` (`read` / `write` / `rw`), `size`, `slot` |
 | `debug_step` | 单步执行一条 CPU 指令并返回符号化后的 PC 位置 | 无 |

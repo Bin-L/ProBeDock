@@ -26,8 +26,10 @@
 ## 关键模块说明
 
 1. **后端守护进程（`capture/`）**：
-   - **`lib.rs`**：单实例 HTTP 服务（默认绑定 `127.0.0.1:37651`）、`LogStore` 内存 4000 行环形缓存 + `.jsonl` 磁盘落盘回溯、Epoch 轮次切换与 15 秒高频重启检测（≥ 4 次告警）；为 `Row` 维护可选 `direction`（`"tx"` / `"rx"`）并在 `compact=1` 输出 `[#id UART TX]` / `[#id RTT#ch RX]` 等方向标签，同时在回放筛选与烧录后 `rtt_address` 持久化上保持同步。
-   - **`jlink.rs` / `probe.rs`**：双调试探针引擎。优先通过 `libloading` 动态加载系统探索到的 `JLink_x64.dll`；在 `Flash` / `Reset` 放行前通过 `clear_rtt_magic_if_present` + `wait_rtt_magic_ready` 兼容带 Bootloader 跳转的固件，确保完整识别多通道 RTT 描述符；当未指定或使用通用 CMSIS-DAP / ST-Link / WCH-Link / RISC-V 时路由至 `probe-rs`。
+   - **`lib.rs`**：单实例 HTTP 服务（默认绑定 `127.0.0.1:37651`）、`LogStore` 内存 4000 行环形缓存 + `.jsonl` 磁盘落盘回溯、Epoch 轮次切换与设备自行重启检测（60 秒内合计约 4 次启动即告警，上位机复位不计入）；为 `Row` 维护可选 `direction`（`"tx"` / `"rx"`）并在 `compact=1` 输出 `[#id UART TX]` / `[#id RTT#ch RX]` 等方向标签，并在回放筛选上保持同步。`last_build` 记录最近一次编译的工程、目标与产物，烧录、RTT 定位和符号解析都据此取文件；编译、烧录等硬件任务由任务锁互斥，进度见 `/api/status` 的 `job`。
+   - **`jlink.rs` / `probe.rs`**：双调试探针引擎。优先通过 `libloading` 动态加载系统探索到的 `JLink_x64.dll`；在 `Flash` / `Reset` 放行前通过 `clear_rtt_magic_if_present` + `wait_rtt_magic_ready` 兼容带 Bootloader 跳转的固件，确保完整识别多通道 RTT 描述符；当未指定或使用通用 CMSIS-DAP / ST-Link / WCH-Link / RISC-V 时路由至 `probe-rs`。两者共用固件回读校验、DWT 观察点编码（区分 ARMv7-M / ARMv8-M）与 Cortex-M 现场分析，并轮询 `DHCSR.S_RESET_ST` 发现芯片自行复位。
+   - **`protection.rs`**：STM32 / GD32 读保护。`prepare` 在擦写前核对芯片 ID、内核与选项字节布局，读取保护级别并按需解除，`lock_after_flash` 回读校验后写入 Level 1；两后端只实现寄存器读写、复位和重连。其余选项位保持原值，任何路径都不写 Level 2。
+   - **`firmware.rs` / `progress.rs`**：HEX/ELF/BIN 段解析，以及编译、烧录的任务进度。
    - **`input.rs`**：Windows 异步/同步混合 COM 口读写管理器（`UartManager::start` 在 600ms 内直报打开失败、`stop` 同步回收 OS 串口句柄）以及 Telnet RTT IAC 过滤与 UTF-8 安全分帧器。
    - **`build.rs` / `keil.rs`**：统一工程识别与构建输出解析器（Keil UV4、CMake File API `codemodel-v2`、CMSIS `cbuild`、IAR `iarbuild`、Rust `Cargo`）。
    - **`elf.rs` / `svd.rs`**：基于 `object` + `addr2line` + `gimli` 的 ELF/AXF 符号和行号提取，以及基于 `svd-parser` 的 CMSIS-SVD 派生外设与寄存器位域解码。
@@ -36,7 +38,8 @@
    - 为避免重打包兼容性问题，[tauri.conf.json](../src-tauri/tauri.conf.json) 中配置了原生对话框、WebView2 CSP 与 `ProbeDock.html` 资源打包。
 3. **前端工作台（`src/`）**：
    - [main.tsx](../src/main.tsx)：顶层连接栏、可折叠动作条、左右悬浮覆盖配置/检查器抽屉、`MemoLogRow` + 虚拟化 `LogStreamPane`（前缀和偏移 + 行高缓存 + `ResizeObserver` 护栏 + 按当前视图剪枝 `filterRows` + 链式非重入轮询 + 首帧 `tail=1000`）、`↗ 发送` / `↙ 接收` 行标记、以及右上角自动消退通知栈。
-   - [WaveformDock.tsx](../src/WaveformDock.tsx) & [plotUtils.ts](../src/plotUtils.ts)：Canvas 多通道示波器渲染引擎，支持 `叠加 / 分轨 / 共享Y轴` 三模式、图例悬停高亮、`全显` 一键恢复、平直线防遮挡错开、不可变 `frozenSamples` 暂停快照（跨 `4000` 点环形淘汰依然定格并精确计数）、零分配 `summarizeTelemetrySeries`，以及 `collectChannelPoints` 对窗口外孤立单点的过滤。
+   - [WaveformDock.tsx](../src/WaveformDock.tsx) & [plotUtils.ts](../src/plotUtils.ts)：Canvas 多通道示波器渲染引擎，支持 `叠加 / 分轨 / 共享Y轴` 三模式、图例悬停高亮、`全显` 一键恢复、平直线防遮挡错开、不可变 `frozenSamples` 暂停快照（跨 `4000` 点环形淘汰依然定格并精确计数）、零分配 `summarizeTelemetrySeries`，以及 `collectChannelPoints` 对窗口外孤立单点的过滤；横轴可在真实时间与样本序号间切换。
+   - [projectConfig.ts](../src/projectConfig.ts)：换工程时清空旧工程的目标、芯片、RTT 地址、SVD 与固件路径。执行编译、烧录、连接前先提交界面配置，AI 端修改配置后界面自动跟随。
 
 ---
 
@@ -45,6 +48,8 @@
 写请求使用 `Content-Type: application/json` 和 `Authorization: Bearer <token>`。带 `Origin` 的请求须来自当前回环地址。令牌生成后保存在当前用户的数据目录中，Windows 上为 `%LOCALAPPDATA%\Tracebench\http-token`。桌面端与 MCP 自动读取，浏览器通过 `--browser-url` 获得会话凭据。
 
 实时日志增量读取时，将上次返回的 `session` 随 `after` 一起提交。会话变化时，服务从新会话首条开始读取。历史回放用 `next_offset` 续页，响应受行数和字节数共同限制，`null` 表示已到末页。
+
+`/api/wait` 与 `/api/expect` 省略 `after` 时，只匹配最近一次上位机动作（发送、复位、烧录、供电、连接、标记）之后的设备输出，避免命中上一轮的旧日志；传 `after=0` 可搜索整个会话。
 
 ### 状态、日志与会话
 - `GET /`：返回内置单文件网页版 `ProbeDock.html`
@@ -61,10 +66,10 @@
 - `POST /api/connect` / `POST /api/disconnect`：一键全连（一端失败返回 `partial_warning` 不阻断另一端）或全断
 - `POST /api/send` / `POST /api/framing`：发送 RTT/UART 数据与在线切换 `line`/`raw` 帧模式
 - `GET /api/config` / `POST /api/config`：读取与持久化全局配置
-- `POST /api/project/inspect` / `POST /api/build` / `POST /api/flash`：工程解析、编译与 SHA-256 校验烧录
-- `POST /api/target/reset` / `halt` / `go` / `diagnose` / `power`：目标运行控制、Fault 现场抓取与 5V 供电
+- `POST /api/project/inspect` / `POST /api/build` / `POST /api/flash`：工程解析、编译与烧录（回读一致才跳过擦写）
+- `POST /api/target/reset` / `halt` / `go` / `diagnose` / `power`：目标运行控制、Fault 现场抓取与 5V 供电（或外部电源脚本）
 - `POST /api/swo` / `POST /api/mem/read` / `write` / `POST /api/symbols` / `POST /api/var/read` / `write`：SWO、内存及 ELF 变量读写
-- `POST /api/svd/peripherals` / `read`：CMSIS-SVD 外设列表与寄存器位域实时解码
+- `POST /api/svd/peripherals` / `read`：CMSIS-SVD 外设列表与寄存器位域实时解码；整外设读取默认跳过有读副作用的寄存器并列入 `skipped`
 - `POST /api/debug/breakpoint` / `watchpoint` / `step` / `wait_halt`：硬件断点、DWT 数据观察点与单步调试
 
 ---

@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use svd_parser::svd::{
-    Access, BitRange, Cluster, DimElement, MaybeArray, Peripheral, Register, RegisterCluster,
+    Access, Cluster, DimElement, Field, MaybeArray, Peripheral, Register, RegisterCluster,
+    RegisterProperties,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -21,6 +22,8 @@ pub struct SvdRegisterInfo {
     pub address: u64,
     pub size_bits: u32,
     pub access: String,
+    /// SVD 声明的读副作用（clear / set / modify…），为空表示未声明。
+    pub read_action: Option<String>,
     pub reset_value: Option<u64>,
     pub description: Option<String>,
     pub fields: Vec<SvdFieldInfo>,
@@ -69,10 +72,6 @@ pub struct SvdIndex {
     pub peripherals: BTreeMap<String, SvdPeripheral>,
 }
 
-fn bit_range_to_offset_width(br: &BitRange) -> (u32, u32) {
-    (br.offset, br.width)
-}
-
 fn access_label(acc: Option<Access>) -> String {
     match acc {
         Some(Access::ReadOnly) => "RO".into(),
@@ -108,96 +107,120 @@ fn dim_indices(dim: &DimElement) -> Vec<(String, u64)> {
     out
 }
 
-fn expand_reg(reg: &Register, base_addr: u64, prefix: &str, prefix_off: u64) -> Vec<SvdRegisterInfo> {
-    let mut out = Vec::new();
-    match reg {
-        MaybeArray::Single(info) => {
-            let offset = prefix_off + info.address_offset as u64;
-            let fields = info
-                .fields
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|f| match f {
-                    MaybeArray::Single(fi) => {
-                        let (bit_offset, bit_width) = bit_range_to_offset_width(&fi.bit_range);
-                        Some(SvdFieldInfo {
-                            name: fi.name.clone(),
-                            bit_offset,
-                            bit_width,
-                            description: fi.description.clone(),
-                        })
-                    }
-                    MaybeArray::Array(fi, dim) => {
-                        let (bit_offset, bit_width) = bit_range_to_offset_width(&fi.bit_range);
-                        Some(SvdFieldInfo {
-                            name: format!("{}[0..{}]", fi.name, dim.dim.saturating_sub(1)),
-                            bit_offset,
-                            bit_width,
-                            description: fi.description.clone(),
-                        })
-                    }
-                })
-                .collect();
-            out.push(SvdRegisterInfo {
-                name: format!("{prefix}{}", info.name),
-                offset,
-                address: base_addr + offset,
-                size_bits: info.properties.size.unwrap_or(32),
-                access: access_label(info.properties.access),
-                reset_value: info.properties.reset_value,
-                description: info.description.clone(),
-                fields,
-            });
-        }
-        MaybeArray::Array(info, dim) => {
-            let fields: Vec<SvdFieldInfo> = info
-                .fields
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|f| match f {
-                    MaybeArray::Single(fi) => {
-                        let (bit_offset, bit_width) = bit_range_to_offset_width(&fi.bit_range);
-                        Some(SvdFieldInfo {
-                            name: fi.name.clone(),
-                            bit_offset,
-                            bit_width,
-                            description: fi.description.clone(),
-                        })
-                    }
-                    MaybeArray::Array(fi, d) => {
-                        let (bit_offset, bit_width) = bit_range_to_offset_width(&fi.bit_range);
-                        Some(SvdFieldInfo {
-                            name: format!("{}[0..{}]", fi.name, d.dim.saturating_sub(1)),
-                            bit_offset,
-                            bit_width,
-                            description: fi.description.clone(),
-                        })
-                    }
-                })
-                .collect();
-            for (i, (label, stride)) in dim_indices(dim).into_iter().enumerate() {
-                let name = if info.name.contains("%s") {
-                    info.name.replace("%s", &label)
-                } else {
-                    expand_dim_name(&info.name, i as u32)
-                };
-                let offset = prefix_off + (info.address_offset as u64) + stride;
-                out.push(SvdRegisterInfo {
-                    name: format!("{prefix}{name}"),
-                    offset,
-                    address: base_addr + offset,
-                    size_bits: info.properties.size.unwrap_or(32),
-                    access: access_label(info.properties.access),
-                    reset_value: info.properties.reset_value,
-                    description: info.description.clone(),
-                    fields: fields.clone(),
-                });
+/// 寄存器未写明的 size / access / resetValue 逐级继承自 cluster → peripheral → device。
+fn inherit(own: RegisterProperties, parent: RegisterProperties) -> RegisterProperties {
+    let mut merged = own;
+    merged.size = own.size.or(parent.size);
+    merged.access = own.access.or(parent.access);
+    merged.reset_value = own.reset_value.or(parent.reset_value);
+    merged.reset_mask = own.reset_mask.or(parent.reset_mask);
+    merged
+}
+
+fn expand_fields(fields: &[Field]) -> Vec<SvdFieldInfo> {
+    let mut out = Vec::with_capacity(fields.len());
+    for f in fields {
+        match f {
+            MaybeArray::Single(fi) => out.push(SvdFieldInfo {
+                name: fi.name.clone(),
+                bit_offset: fi.bit_range.offset,
+                bit_width: fi.bit_range.width,
+                description: fi.description.clone(),
+            }),
+            MaybeArray::Array(fi, dim) => {
+                for (i, (label, stride)) in dim_indices(dim).into_iter().enumerate() {
+                    out.push(SvdFieldInfo {
+                        name: if fi.name.contains("%s") {
+                            fi.name.replace("%s", &label)
+                        } else {
+                            expand_dim_name(&fi.name, i as u32)
+                        },
+                        bit_offset: fi.bit_range.offset + stride as u32,
+                        bit_width: fi.bit_range.width,
+                        description: fi.description.clone(),
+                    });
+                }
             }
         }
     }
     out
+}
+
+fn expand_reg(
+    reg: &Register,
+    base_addr: u64,
+    prefix: &str,
+    prefix_off: u64,
+    defaults: RegisterProperties,
+) -> Vec<SvdRegisterInfo> {
+    let (info, instances) = match reg {
+        MaybeArray::Single(info) => (info, vec![(info.name.clone(), 0)]),
+        MaybeArray::Array(info, dim) => (
+            info,
+            dim_indices(dim)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (label, stride))| {
+                    let name = if info.name.contains("%s") {
+                        info.name.replace("%s", &label)
+                    } else {
+                        expand_dim_name(&info.name, i as u32)
+                    };
+                    (name, stride)
+                })
+                .collect(),
+        ),
+    };
+    let props = inherit(info.properties, defaults);
+    let raw_fields = info.fields.as_deref().unwrap_or(&[]);
+    let fields = expand_fields(raw_fields);
+    let read_action = info
+        .read_action
+        .or_else(|| raw_fields.iter().find_map(|f| f.read_action))
+        .map(|a| format!("{a:?}").to_ascii_lowercase());
+    instances
+        .into_iter()
+        .map(|(name, stride)| {
+            let offset = prefix_off + u64::from(info.address_offset) + stride;
+            SvdRegisterInfo {
+                name: format!("{prefix}{name}"),
+                offset,
+                address: base_addr + offset,
+                size_bits: props.size.unwrap_or(32),
+                access: access_label(props.access),
+                read_action: read_action.clone(),
+                reset_value: props.reset_value,
+                description: info.description.clone(),
+                fields: fields.clone(),
+            }
+        })
+        .collect()
+}
+
+/// 判断「成批读取整个外设」时该寄存器是否应跳过，返回跳过原因。
+/// 很多厂商 SVD（包括 ST）不写 readAction，因此对公认会被读操作改变状态的寄存器名额外兜底。
+pub fn bulk_read_hazard(periph: &SvdPeripheral, reg: &SvdRegisterInfo) -> Option<String> {
+    if matches!(reg.access.as_str(), "WO" | "W1") {
+        return Some("只写寄存器".into());
+    }
+    if let Some(action) = reg.read_action.as_deref() {
+        return Some(format!("SVD 声明读取有副作用 ({action})"));
+    }
+    let leaf = reg.name.rsplit('.').next().unwrap_or("").to_ascii_uppercase();
+    let short = leaf
+        .strip_prefix(&format!("{}_", periph.name.to_ascii_uppercase()))
+        .unwrap_or(&leaf)
+        .to_owned();
+    if matches!(short.as_str(), "DR" | "RDR" | "RXDR" | "RXD" | "RBR" | "RDATA")
+        || short.contains("FIFO")
+        || short.starts_with("GRXSTSP")
+    {
+        return Some("数据/FIFO 寄存器，读取会取走数据或清除标志".into());
+    }
+    if short == "SR2" && periph.name.to_ascii_uppercase().contains("I2C") {
+        return Some("读取 SR1 后再读 SR2 会清除 ADDR 标志".into());
+    }
+    None
 }
 
 fn collect_cluster_regs(
@@ -205,12 +228,13 @@ fn collect_cluster_regs(
     base_addr: u64,
     prefix: &str,
     prefix_off: u64,
+    defaults: RegisterProperties,
     out: &mut Vec<SvdRegisterInfo>,
 ) {
     for item in items {
         match item {
             RegisterCluster::Register(reg) => {
-                out.extend(expand_reg(reg, base_addr, prefix, prefix_off));
+                out.extend(expand_reg(reg, base_addr, prefix, prefix_off, defaults));
             }
             RegisterCluster::Cluster(cluster) => match cluster {
                 Cluster::Single(ci) => {
@@ -220,6 +244,7 @@ fn collect_cluster_regs(
                         base_addr,
                         &sub_prefix,
                         prefix_off + ci.address_offset as u64,
+                        inherit(ci.default_register_properties, defaults),
                         out,
                     );
                 }
@@ -236,6 +261,7 @@ fn collect_cluster_regs(
                             base_addr,
                             &sub_prefix,
                             prefix_off + (ci.address_offset as u64) + stride,
+                            inherit(ci.default_register_properties, defaults),
                             out,
                         );
                     }
@@ -302,7 +328,14 @@ impl SvdIndex {
 
                 let mut regs = Vec::new();
                 if let Some(ref children) = reg_source.registers {
-                    collect_cluster_regs(children, base_address, "", 0, &mut regs);
+                    let defaults = inherit(
+                        inherit(
+                            info.default_register_properties,
+                            reg_source.default_register_properties,
+                        ),
+                        device.default_register_properties,
+                    );
+                    collect_cluster_regs(children, base_address, "", 0, defaults, &mut regs);
                 }
                 regs.sort_by_key(|r| (r.offset, r.name.clone()));
 
@@ -607,6 +640,33 @@ mod tests {
         assert_eq!(decoded.fields[0].value, 0x1A);
         assert_eq!(decoded.fields[1].name, "DIV_Fraction");
         assert_eq!(decoded.fields[1].value, 5);
+    }
+
+    #[test]
+    fn inherits_defaults_expands_field_arrays_and_flags_read_hazards() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<device schemaVersion="1.1">
+  <name>T</name><size>16</size><access>read-only</access>
+  <peripherals><peripheral><name>USART1</name><baseAddress>0x40000000</baseAddress>
+    <registers>
+      <register><name>SR</name><addressOffset>0</addressOffset>
+        <fields><field><dim>3</dim><dimIncrement>2</dimIncrement><name>CH%s</name><bitOffset>1</bitOffset><bitWidth>2</bitWidth></field></fields>
+      </register>
+      <register><name>DR</name><addressOffset>4</addressOffset></register>
+      <register><name>KEY</name><addressOffset>8</addressOffset><access>write-only</access></register>
+      <register><name>ISR</name><addressOffset>12</addressOffset><readAction>clear</readAction></register>
+    </registers></peripheral></peripherals>
+</device>"#;
+        let idx = SvdIndex::parse_xml("mem.svd".into(), xml).unwrap();
+        let p = idx.get_peripheral("USART1").unwrap();
+        let reg = |n: &str| p.registers.iter().find(|r| r.name == n).unwrap();
+        assert_eq!((reg("SR").size_bits, reg("SR").access.as_str()), (16, "RO"));
+        let bits: Vec<_> = reg("SR").fields.iter().map(|f| (f.name.as_str(), f.bit_offset)).collect();
+        assert_eq!(bits, [("CH0", 1), ("CH1", 3), ("CH2", 5)]);
+        assert!(bulk_read_hazard(p, reg("SR")).is_none());
+        for name in ["DR", "KEY", "ISR"] {
+            assert!(bulk_read_hazard(p, reg(name)).is_some(), "{name}");
+        }
     }
 
     #[test]

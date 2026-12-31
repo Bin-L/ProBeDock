@@ -31,6 +31,8 @@ export interface LogFilterOptions {
   exclude?: string;
   useRegex?: boolean;
   keepEpochBanners?: boolean;
+  /** 限定某一路数据时仍显示系统事件（连接、掉线、崩溃符号等），文本与级别过滤照常生效。 */
+  includeSystem?: boolean;
   hideEmpty?: boolean;
 }
 
@@ -263,7 +265,8 @@ export function filterRows(
   const filtered = rows.filter((r) => {
     const transport = rowTransport(r);
     if (opts.sourceFilter && opts.sourceFilter !== "ALL" && transport !== opts.sourceFilter) {
-      if (!(opts.keepEpochBanners && isEpochBanner(r) && !hasTextFilter)) {
+      const systemEvent = opts.includeSystem && transport === "SYS";
+      if (!systemEvent && !(opts.keepEpochBanners && isEpochBanner(r) && !hasTextFilter)) {
         return false;
       }
     }

@@ -20,23 +20,34 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 
 ### 2. J-Link RTT 与串口独立控制 + 双探针引擎
 - **J-Link / RTT 与串口 UART 独立解耦**：顶部栏与硬件抽屉均支持单独 `连接 J-Link` / `断开`、单独 `选择串口 + 打开串口` / `关闭`，也支持 `一键全连`（一侧失败不阻断另一侧）。
-- **双引擎后端**：默认直连 `JLink_x64.dll` 与 Keil 共存；内置 `probe-rs` 后端支持 ST-Link、CMSIS-DAP、WCH-Link、ESP USB-JTAG 与 RISC-V 芯片（烧录、RTT、断点、单步、内存与核心现场读取）。
+- **双引擎后端**：默认直连 `JLink_x64.dll` 与 Keil 共存；内置 `probe-rs` 后端支持 ST-Link、CMSIS-DAP、WCH-Link、ESP USB-JTAG 与 RISC-V 芯片（烧录、RTT、断点、DWT 观察点、单步、内存、复位与核心现场读取，拔插后自动重连）。SWO、J-Link 5V 供电、Core / NRST 引脚复位仅 J-Link 后端支持，probe-rs 下会明确报错；断电重启可配置外部电源脚本。
 
 ### 3. 多工具链编译与智能烧录闭环
-- 原生解析 **Keil `.uvprojx` / `.uvmpw`**、**CMake + Ninja / File API (`codemodel-v2`)**、**CMSIS `cbuild`**、**IAR `.ewp/.eww`**、**Rust `Cargo.toml`** 与自定义 Shell 构建命令。
-- 烧录前校验固件 SHA-256，内容一致默认跳过擦写直接复位；汇总 Flash / RAM 占用及增量变化；支持正常复位 / Core 软复位 / NRST 引脚复位与 J-Link 5V 目标供电控制。
-- **Bootloader 安全 RTT 重连同步**：烧录或复位放行芯片前先清理旧 RAM 中的 `"SEGGER RTT"` 魔数，并等待 Bootloader 跳转至 APP 初始化控制块与额外 Up 通道（如 `RTT#1 Telemetry`）后再挂载 RTT，自动持久化新地址。
+- 原生解析 **Keil `.uvprojx` / `.uvmpw`**、**CMake + Ninja / File API (`codemodel-v2`)**、**CMSIS `cbuild`**、**IAR `.ewp/.eww`**、**Rust `Cargo.toml`** 与自定义 Shell 构建命令。CMake 工程含多个可执行目标时，目标名写成 `preset::target`。
+- 烧录、RTT 定位和符号解析只使用**当前工程最近一次编译**的产物；编译失败后拒绝烧录旧固件，产物无法唯一确定时会提示指定，不做猜测。
+- 烧录前核对探针序列号、芯片型号和接口，与当前连接不一致时先重连；指定的探针不在线时报错，不改用其他探针。
+- 与上次烧录的固件相同、且**回读芯片内容一致**时才跳过擦写直接复位；烧录过程显示进度；汇总 Flash / RAM 占用及增量变化；支持正常复位 / Core 软复位 / NRST 引脚复位与 J-Link 5V 目标供电控制。
+- **STM32 / GD32 读保护（可选，默认关闭）**：「硬件 → 烧录读保护」可开启烧录前自动解除（**会全片擦除**）与烧录后自动加锁（RDP Level 1）。
+  - STM32：F0 / F1 / F2 / F3 / F4 / F7 / G0 / G4 / C0 / L0 / L1 / L4 / L5 / U0 / U3 / U5 / H7 / WL。L5 / U3 / U5 启用 TrustZone、U0 / U3 / U5 设置了 OEM1 密码、WL 启用安全区时会拒绝操作。
+  - GD32：F10x / F1x0 / F20x / F30x / F3x0 / F403 / F4xx / E10x / E23x / E50x / C10x / L233（对应官方的“低级别保护”）。GD32 芯片请直接选择 GD32 型号，不要用 STM32 型号代替。
+  - J-Link 与 probe-rs 后端通用。操作前核对芯片 ID、内核或选项字节布局，与所选型号不符时拒绝执行。
+  - 不支持：H5 / H7R / H7S（没有 RDP，改用产品生命周期状态，误操作可能永久锁死）、WB（解除保护可能损坏 ST 无线固件）、WBA / WB0 / WL3（控制器或流程不同，未适配）、N6（无片内 Flash）、GD32 的 W51x / H7xx / A50x 与 RISC-V 系列（控制器不同，未适配）。
+  - 加锁前先回读校验固件；加锁后断开调试器，目标需**重新上电**才能运行，RTT 与在线调试不再可用。不提供不可逆的 Level 2。
+  - 芯片已加保护而未开启自动解除时，烧录会报错停止，不会擦除芯片。若 J-Link 软件曾勾选“记住”自动解锁，请在 J-Link Configurator 中重置该选项。
+- **Bootloader 安全 RTT 重连同步**：烧录或复位放行芯片前先清理旧 RAM 中的 `"SEGGER RTT"` 魔数，并等待 Bootloader 跳转至 APP 初始化控制块与额外 Up 通道（如 `RTT#1 Telemetry`）后再挂载 RTT；自动解析的地址只用于当次连接，不会写进配置影响其他工程。
 
 ### 4. 在线调试、CMSIS-SVD 解码与 Cortex-M 死机诊断
-- 支持按地址或 ELF 符号读写目标内存及 C 全局/静态变量、硬件断点、Cortex-M DWT 数据观察点、单步执行与 SWO/ITM Trace。
+- 支持按地址或 ELF 符号读写目标内存及 C 全局/静态变量、硬件断点、Cortex-M DWT 数据观察点、单步执行与 SWO/ITM Trace。写变量要求符号名完全匹配，类型宽度须与符号大小一致。
+- 读取整个外设时跳过读操作有副作用的寄存器（DR、FIFO、读清零），需要时可单独读取。
+- **实时目标保护**：开启后断言超时与快照不再自动暂停 CPU，适合电机、电源类设备。
 - 内置 DWARF 源码行号解析与 Cortex-M0/M0+/M3/M4/M7/M33 异常栈帧反解、Reset Reason（如 `RCC->CSR`）读取与 CMSIS-SVD 外设位域自动解码。
 
 ### 5. 紧凑工作台 UI、示波器级波形与 MCP 闭环
 - **非挤压悬浮覆盖抽屉**：左栏 `☰ 硬件` 与右栏 `检查器` 默认收起，日志区恒定占满 100% 宽；点开浮于两侧，点击外部窗口或按 `Esc` 自动收回。
 - **TX/RX 收发双向可辨与同排搜索**：在「分屏 / 融合 / RTT / UART」及离线回放中均以 `↗ 发送` / `↙ 接收` 徽章、左侧色带与颜色直观区分发送与接收消息（同时保持 `expect_logs` 与波形不被 TX 回显误触发）；统一 `过滤 + 排除 + .* 正则 + 查找 (Ctrl+F)` 搜索集群，选项收于 `⚙ 显示` 弹出层；顶部 `调试条` 单按钮展开/收起编译与内核动作栏；通知采用右上角 3 秒自动消退堆栈浮层。
 - **万行级虚拟滚动与稳定贴底**：日志流采用行高估算+实测缓存虚拟滚动，4000 行缓冲下仅渲染视口几十行 DOM；首帧直读内存 `tail=1000` 并配合链式非重入轮询、`ResizeObserver` 护栏与「自动滚屏 / ↓ 跳到底部最新」保持 60fps 跟手。
-- **示波器级多通道遥测波形**：解析 `key=value`、FireWater CSV 与 Raw HEX JustFloat（`float32[] + 00 00 80 7F`）；支持 **叠加（平直线自动错开） / 分轨（独立水平轨道） / 共享 Y 轴** 三种视图、图例悬停高亮与「全显」一键恢复、自动屏蔽窗口外一次性单点噪声、框选放大 / 拖动平移 / 滚轮缩放、`暂停看图` 冻结不可变快照并累计后台真实新增点数、统计表与导出 CSV。
-- **Epoch 测试轮次分段 & 死机环告警**：每次烧录、复位或手动点击 `+ Epoch` 均切分新测试轮次；15 秒内连续复位 ≥ 4 次自动触发 Watchdog/Fault 重启循环告警。
+- **示波器级多通道遥测波形**：解析 `key=value`、FireWater CSV 与 Raw HEX JustFloat（`float32[] + 00 00 80 7F`）；支持 **叠加（平直线自动错开） / 分轨（独立水平轨道） / 共享 Y 轴** 三种视图、图例悬停高亮与「全显」一键恢复、自动屏蔽窗口外一次性单点噪声、框选放大 / 拖动平移 / 滚轮缩放、`暂停看图` 冻结不可变快照并累计后台真实新增点数、时间轴 / 序号轴切换、统计表与导出 CSV。
+- **Epoch 测试轮次分段 & 死机环告警**：每次烧录、复位或手动点击 `+ Epoch` 均切分新测试轮次；设备**自行重启**（内核复位标志或启动横幅识别）在 60 秒内合计启动约 4 次时触发重启循环告警，上位机主动复位和烧录不计入。
 
 ---
 
@@ -53,6 +64,9 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 │       ├── probe.rs          # probe-rs 后端（ST-Link / CMSIS-DAP / RISC-V 等）
 │       ├── input.rs          # 同步串口管理 (COM)、Telnet RTT 与 UTF-8/Raw HEX 分帧
 │       ├── build.rs / keil.rs# Keil / CMake / cbuild / IAR / Cargo 多工具链解析与构建
+│       ├── firmware.rs       # HEX/ELF/BIN 固件段解析（回读校验与容量统计）
+│       ├── protection.rs     # STM32 / GD32 读保护解除与加锁（两种后端共用）
+│       ├── progress.rs       # 编译/烧录任务进度
 │       ├── elf.rs / svd.rs   # ELF/DWARF 符号行号解析与 CMSIS-SVD 位域解码
 │       ├── discover.rs       # 注册表与 SetupAPI USB/工具链自动探测
 │       └── config.rs         # 配置持久化与标准化
@@ -61,6 +75,7 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 │   ├── WaveformDock.tsx      # 多通道交互示波器波形控件
 │   ├── ConnectionSettings.tsx# 折叠式板卡预设与动态串口扫描器
 │   ├── api.ts                # Tauri IPC / HTTP 双通道客户端
+│   ├── projectConfig.ts      # 换工程时的配置归属与清理规则
 │   ├── logUtils.ts / plotUtils.ts / boardPresets.ts / types.ts / style.css
 ├── src-tauri/                # Tauri 2 桌面壳（直接构建为 ProbeDock.exe，内嵌前端资源与 --capture 兜底）
 │   ├── Cargo.toml            # 定义 [[bin]] name = "ProbeDock"
@@ -127,6 +142,8 @@ npm install
 npm run test:ui
 npx tsc --noEmit
 cargo test --manifest-path capture/Cargo.toml
+# 桌面端内嵌的采集服务不含 probe-rs，改动后端时一并验证
+cargo test --no-default-features --lib --manifest-path capture/Cargo.toml
 
 # 3. 单独构建前端与单文件 ProbeDock.html
 npm run build
@@ -145,6 +162,8 @@ cargo tauri build
 
 ## 配置与数据存储
 - 配置文件默认位于 `%LOCALAPPDATA%\Tracebench\config.json`，可通过环境变量 `TRACEBENCH_CONFIG` 或 `--config` 覆盖。
+- 从旧版本升级时，若配置中已有工程路径，会清除一次旧的 RTT 地址与固件路径（旧版会自动回填，可能属于其他工程）；手动填写过的需重新填写。
+- 「硬件 → 目标保护与录制」可设置：实时目标保护、启动横幅正则、录制目录上限（默认 0，不自动删除）、外部电源脚本（`{action}` 替换为 `on` / `off` / `cycle`，也可读取环境变量 `PROBEDOCK_POWER_ACTION`）。
 - 会话录制文件（`.jsonl`）保存在工作目录 `recordings/`、Tauri 应用数据目录或 `--out` 指定目录中，支持界面离线分页回放与 AI 读取分析。
 
 ---

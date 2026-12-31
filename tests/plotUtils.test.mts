@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  axisIndexAt,
+  axisValueAt,
+  buildTimeAxis,
   clampViewWindow,
   collectChannelPoints,
   collectTelemetryRows,
@@ -136,5 +139,23 @@ describe("plotUtils", () => {
 
     const r = computeSeriesRange([1200, 1200]);
     assert.ok(r.min < 1200 && r.max > 1200);
+  });
+
+  it("spreads batched samples over real time and inverts the axis", () => {
+    const at = (ts: number, id: number) => ({ id, ts, values: { v: id } });
+    // 三个样本同批到达，随后断流 10 秒，再来一批两个。
+    const samples = [at(1000, 1), at(1030, 2), at(1030, 3), at(1030, 4), at(11030, 5), at(11030, 6)];
+    const axis = buildTimeAxis(samples);
+    assert.deepEqual(Array.from(axis).map((v) => Math.round(v)), [1000, 1010, 1020, 1030, 11005, 11030]);
+    for (let i = 1; i < axis.length; i++) assert.ok(axis[i] > axis[i - 1]);
+    for (const idx of [0, 0.5, 2, 3.25, 5]) {
+      assert.ok(Math.abs(axisIndexAt(axis, axisValueAt(axis, idx)) - idx) < 1e-6);
+    }
+    assert.equal(axisIndexAt(axis, 0), 0);
+    assert.equal(axisIndexAt(axis, 1e9), 5);
+    assert.equal(axisValueAt(null, 3.5), 3.5);
+    // 系统时钟回拨时仍保持递增。
+    const back = buildTimeAxis([at(2000, 1), at(1500, 2), at(1600, 3), at(2100, 4)]);
+    for (let i = 1; i < back.length; i++) assert.ok(back[i] > back[i - 1]);
   });
 });
