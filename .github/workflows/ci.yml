@@ -38,4 +38,6 @@ jobs:
       - run: cargo test --locked --manifest-path capture/Cargo.toml
       # 桌面端以关闭 probe-rs 的方式内嵌采集服务，单独验证这条编译路径。
       - run: cargo test --locked --no-default-features --lib --manifest-path capture/Cargo.toml
+      # 桌面端把 release 版 trace-capture.exe 作为资源打包，缺少时构建脚本会报错。
+      - run: npm run capture
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml
