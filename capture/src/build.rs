@@ -1884,7 +1884,7 @@ Total number of warnings: 1
         assert_eq!(found, Ok(Some(debug.clone())));
         let res = finalize(&d.0, found, None);
         assert!(res.success);
-        assert_eq!(res.firmware_path, Some(debug.display().to_string()));
+        assert_eq!(res.firmware_path.map(PathBuf::from), Some(debug));
 
         // 无法唯一确定时：编译仍算成功，但不猜固件。
         let ambiguous = locate_artifact(&d.0, SystemTime::now(), &["out"], None);
