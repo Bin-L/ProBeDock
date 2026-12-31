@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -41,3 +42,56 @@ jobs:
       # 桌面端把 release 版 trace-capture.exe 作为资源打包，缺少时构建脚本会报错。
       - run: npm run capture
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            capture/target
+            src-tauri/target
+          key: installer-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: installer-${{ runner.os }}-
+      # 缓存里可能有旧版本号的安装包，先清掉，避免一起上传。
+      - run: Remove-Item -Recurse -Force -ErrorAction Ignore src-tauri/target/release/bundle; exit 0
+      - run: npm ci
+      # beforeBuildCommand 会先编译 trace-capture.exe 和前端。
+      - run: npx --yes @tauri-apps/cli@2.13.1 build -- --locked
+      - name: 安装并启动验证
+        timeout-minutes: 5
+        run: |
+          $setup = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe)
+          if ($setup.Count -ne 1) { throw "应只有一个安装包，实际 $($setup.Count) 个" }
+          $dir = Join-Path $env:RUNNER_TEMP 'ProbeDock'
+          $p = Start-Process $setup[0].FullName -ArgumentList '/S', "/D=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "安装失败，退出码 $($p.ExitCode)" }
+          foreach ($f in 'ProbeDock.exe', 'trace-capture.exe', 'ProbeDock.html') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "安装后缺少 $f" }
+          }
+          # 采集服务由界面加载后拉起，能查到状态说明界面确实运行了。
+          $app = Start-Process (Join-Path $dir 'ProbeDock.exe') -PassThru
+          $status = $null
+          foreach ($i in 1..60) {
+            if ($app.HasExited) { throw "ProbeDock 启动后退出，退出码 $($app.ExitCode)" }
+            try { $status = Invoke-RestMethod http://127.0.0.1:37651/api/status -TimeoutSec 2; break } catch { Start-Sleep 1 }
+          }
+          if (-not $status) { throw '60 秒内采集服务没有启动' }
+          $app.Refresh()
+          "窗口：$($app.MainWindowTitle)"
+          "服务：$((Get-Process trace-capture).Path)"
+          Stop-Process -Name ProbeDock, trace-capture -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProbeDock-Setup
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 30

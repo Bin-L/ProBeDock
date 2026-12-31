@@ -92,6 +92,8 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 ## 快速使用
 
 ### 方式一：桌面便携版
+不想自己编译时，可在 GitHub 的 Actions 页面打开一次成功的 CI 运行，在页面底部 Artifacts 下载 `ProbeDock-Setup`（需登录 GitHub，保留 30 天），解压后运行其中的安装程序。安装包没有代码签名，Windows 可能提示“未知发布者”。
+
 将编译产物 `ProbeDock.exe` 与 `trace-capture.exe`（以及可选的浏览器单文件页面 `ProbeDock.html`）放在同一目录，在预装 Edge WebView2 Runtime 的 Windows 10/11 上双击 `ProbeDock.exe` 即可使用，无需安装向导：
 - **仅连接串口**：顶部串口下拉选中目标口（如 `COM3`）→ 点击 **打开串口**；
 - **连接 J-Link RTT**：点击左上 **`☰ 硬件`** 配置/确认 MCU 型号（或载入工程自动识别）→ 点击顶部 **连接 J-Link**；
