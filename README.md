@@ -4,7 +4,7 @@
 
 # ProbeDock
 
-> 当前版本：**`v0.0.2`** ｜ 开源协议：[Apache License 2.0](LICENSE)
+> 当前版本：**`v0.0.3`** ｜ 开源协议：[Apache License 2.0](LICENSE)
 
 Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。桌面端采用 **Tauri 2 + React 19 + TypeScript**，底层独立 Rust 守护进程 `trace-capture.exe` 负责跨电脑环境自动探测、双引擎调试探针连接（SEGGER **J-Link DLL 直连** / **`probe-rs`**）、多工具链编译与固件烧录、Cortex-M 现场诊断、CMSIS-SVD 寄存器解码、实时示波器波形与 **MCP 闭环调试调度**。
 
@@ -92,7 +92,7 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 ## 快速使用
 
 ### 方式一：桌面便携版
-不想自己编译时，可在 GitHub 的 Actions 页面打开一次成功的 CI 运行，在页面底部 Artifacts 下载 `ProbeDock-Setup`（需登录 GitHub，保留 30 天），解压后运行其中的安装程序。安装包没有代码签名，Windows 可能提示“未知发布者”。
+不想自己编译时，可在 [Releases](https://github.com/Bin-L/ProBeDock/releases) 下载安装包 `ProbeDock_<版本>_x64-setup.exe` 或免安装压缩包 `ProbeDock-v<版本>-win64.zip`。未发布的版本可在 Actions 页面某次成功的 CI 运行底部下载（需登录 GitHub，保留 30 天）。程序没有代码签名，Windows 可能提示“未知发布者”。
 
 将编译产物 `ProbeDock.exe` 与 `trace-capture.exe`（以及可选的浏览器单文件页面 `ProbeDock.html`）放在同一目录，在预装 Edge WebView2 Runtime 的 Windows 10/11 上双击 `ProbeDock.exe` 即可使用，无需安装向导：
 - **仅连接串口**：顶部串口下拉选中目标口（如 `COM3`）→ 点击 **打开串口**；

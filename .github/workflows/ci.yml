@@ -95,3 +95,13 @@ jobs:
           path: src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
           retention-days: 30
+      - name: 整理免安装文件
+        run: |
+          New-Item -ItemType Directory portable | Out-Null
+          Copy-Item src-tauri/target/release/ProbeDock.exe, capture/target/release/trace-capture.exe, dist/ProbeDock.html, README.md, LICENSE portable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProbeDock-Portable
+          path: portable
+          if-no-files-found: error
+          retention-days: 30
