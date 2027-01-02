@@ -111,7 +111,7 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 │   ├── tauri.conf.json
 │   ├── icons/                # 应用图标 (.ico / .png)
 │   └── src/main.rs
-├── scripts/build-single.mjs  # 打包单文件独立 HTML (dist/ProbeDock.html)
+├── scripts/                  # build-single.mjs 打包单文件网页；third-party-licenses.mjs 生成第三方许可证清单；其余供 CI 检查安装包
 ├── tests/                    # Node 原生单测 (npm run test:ui)
 └── docs/                     # 架构与 MCP 工具详细文档
 ```
@@ -132,7 +132,7 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 右下角状态栏一直显示当前版本和更新状态，点它打开「设置 → 关于与更新」。软件启动时和之后每 6 小时检查一次，有新版本时顶部出现「更新到 x.y.z」按钮；也可以手动点「检查更新」，检查失败会写明原因。点「下载并安装」后，软件会断开设备、装到原目录并自动重新打开；正在编译或烧录时不会安装。免安装版会打开安装向导，装好后请改用安装版。
 
 - 手动运行新版安装包时默认「直接覆盖安装」，不需要先卸载；设置和录制的日志都会保留。
-- 更新只从 `update.orivo.top` 读取版本信息和安装包，不上传设置或日志。安装包须通过发布签名和 SHA-256 校验才会运行。
+- 更新只从 `update.orivo.top` 读取版本信息和安装包，不上传设置或日志。和访问任何网站一样，更新服务器能看到你的 IP 地址，请求里还带有当前软件版本号。安装包须通过发布签名和 SHA-256 校验才会运行。
 - AI 工具里的 MCP 进程更新时不会被打断，重新连接 MCP 后使用新版。
 - 0.0.3 及更早的版本没有这个功能，需要手动安装一次新版。
 
@@ -191,6 +191,9 @@ cargo test --no-default-features --lib --manifest-path capture/Cargo.toml
 # 3. 单独构建前端与单文件 ProbeDock.html
 npm run build
 
+# 生成第三方许可证清单 dist/THIRD-PARTY-LICENSES.txt（构建桌面端时会自动执行）
+npm run licenses
+
 # 4. 构建后台守护进程 Release
 npm run capture
 
@@ -209,13 +212,20 @@ cargo tauri build
 2. 用发布工具上传安装包。令牌和私钥只放在发布者本机，不进仓库：
 
 ```bash
-python3 sfpub_cli.py publish --server https://publish.orivo.top \
+python3 sfpub_cli.py publish --server <发布服务地址> \
   --token "sfp_<id>_<secret>" --app probedock --version <版本> \
   --notes "更新说明" --file win=./ProbeDock_<版本>_x64-setup.exe \
   --key ~/.config/sfpub/keys/probedock.key
 ```
 
 软件名 `probedock`、字段 `win` 与签名公钥写在 `capture/src/update.rs`。软件只接受带有效签名的版本，所以**私钥必须备份**：丢失后只能更换公钥，已安装的旧版本无法再自动更新。
+
+### 修改后自行分发
+
+直接编译本仓库得到的软件仍会连接官方更新服务器，发现更高版本时会提示更新，装上后就变回官方版。要分发自己的修改版，请先改 `capture/src/update.rs`：
+
+- `SERVER`、`APP`：换成自己的更新地址和软件名；
+- `PUBLIC_KEY`：换成自己的签名公钥，并同步更新测试 `accepts_a_signature_from_the_real_publish_tool` 里的签名。
 
 ---
 
@@ -230,3 +240,5 @@ python3 sfpub_cli.py publish --server https://publish.orivo.top \
 ## 开源协议
 
 本项目基于 [Apache License 2.0](LICENSE) 发布。
+
+软件包含的第三方组件及其许可证原文列在 `THIRD-PARTY-LICENSES.txt`，随安装包和免安装版一起提供。清单在构建时按锁定的依赖自动生成；依赖没有自带许可证原文时，构建会报错，请把原文补到 `scripts/licenses/`。

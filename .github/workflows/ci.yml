@@ -45,6 +45,7 @@ jobs:
         run: cargo test --locked --lib --manifest-path capture/Cargo.toml -- --ignored online
       # 桌面端把 release 版 trace-capture.exe 作为资源打包，缺少时构建脚本会报错。
       - run: npm run capture
+      - run: npm run licenses
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml
 
   installer:
@@ -78,7 +79,7 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP 'ProbeDock'
           $p = Start-Process $setup[0].FullName -ArgumentList '/S', "/D=$dir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "安装失败，退出码 $($p.ExitCode)" }
-          foreach ($f in 'ProbeDock.exe', 'trace-capture.exe', 'ProbeDock.html') {
+          foreach ($f in 'ProbeDock.exe', 'trace-capture.exe', 'ProbeDock.html', 'LICENSE', 'THIRD-PARTY-LICENSES.txt') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "安装后缺少 $f" }
           }
           # 采集服务由界面加载后拉起，能查到状态说明界面确实运行了。
@@ -139,7 +140,7 @@ jobs:
       - name: 整理免安装文件
         run: |
           New-Item -ItemType Directory portable | Out-Null
-          Copy-Item src-tauri/target/release/ProbeDock.exe, capture/target/release/trace-capture.exe, dist/ProbeDock.html, README.md, LICENSE portable
+          Copy-Item src-tauri/target/release/ProbeDock.exe, capture/target/release/trace-capture.exe, dist/ProbeDock.html, dist/THIRD-PARTY-LICENSES.txt, README.md, LICENSE portable
       - uses: actions/upload-artifact@v4
         with:
           name: ProbeDock-Portable

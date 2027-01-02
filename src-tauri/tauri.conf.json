@@ -5,7 +5,7 @@
   "build": {
     "beforeDevCommand": "npm run capture && npm run dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run capture && npm run build",
+    "beforeBuildCommand": "npm run capture && npm run build && npm run licenses",
     "frontendDist": "../dist"
   },
   "app": {
@@ -47,7 +47,9 @@
     },
     "resources": {
       "../capture/target/release/trace-capture.exe": "trace-capture.exe",
-      "../dist/ProbeDock.html": "ProbeDock.html"
+      "../dist/ProbeDock.html": "ProbeDock.html",
+      "../LICENSE": "LICENSE",
+      "../dist/THIRD-PARTY-LICENSES.txt": "THIRD-PARTY-LICENSES.txt"
     }
   }
 }
