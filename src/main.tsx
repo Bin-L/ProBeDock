@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createRoot } from "react-dom/client";
 import { api, isDesktop, setRequestDevice } from "./api";
 import { DeviceManager, DeviceTabs } from "./DevicePanel";
+import { UpdateCard, useUpdate } from "./UpdatePanel";
 import { coreDebugBlocked, devicesInRows, isEsp, sameDevice, type DeviceAction } from "./devices";
 import { BoardPresets, SerialPortPicker } from "./ConnectionSettings";
 import {
@@ -1903,6 +1904,12 @@ function App() {
     }
   };
 
+  const update = useUpdate();
+  const showUpdate = () => {
+    setLeftOpen(true);
+    requestAnimationFrame(() => document.getElementById("update-card")?.scrollIntoView({ block: "end" }));
+  };
+
   const closeLeft = useCallback((restoreFocus = false) => {
     setLeftOpen(false);
     if (restoreFocus) requestAnimationFrame(() => leftToggleRef.current?.focus());
@@ -2063,6 +2070,12 @@ function App() {
             >
               ☰ 硬件
             </button>
+
+            {update.info?.release && (
+              <button type="button" className="btn xs primary" onClick={showUpdate} title="查看更新内容并安装">
+                新版本 {update.info.release.version}
+              </button>
+            )}
 
             <DeviceTabs
               devices={devices}
@@ -3099,6 +3112,8 @@ function App() {
                 <div className="hint-line mono">录制：{daemonStatus.session.file}</div>
               )}
             </section>
+
+            <UpdateCard update={update} disabled={Boolean(busy)} />
           </div>
           </aside>
         )}

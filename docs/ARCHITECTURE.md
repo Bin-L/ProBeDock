@@ -38,6 +38,7 @@
    - **`elf.rs` / `svd.rs`**：基于 `object` + `addr2line` + `gimli` 的 ELF/AXF 符号和行号提取，以及基于 `svd-parser` 的 CMSIS-SVD 派生外设与寄存器位域解码。
 2. **桌面壳（`src-tauri/`）**：
    - [Cargo.toml](../src-tauri/Cargo.toml) 直接定义 `[[bin]] name = "ProbeDock"`；[main.rs](../src-tauri/src/main.rs) 将前端打包产物静态内嵌，通过 `ensure_daemon()` 优先复用同目录 `trace-capture.exe --serve`，找不到时以自身 `--capture --serve` 兜底启动，`read_logs` 支持透传 `limit` 与 `tail`。
+   - **在线更新**：[update.rs](../src-tauri/src/update.rs) 提供界面命令，[capture/src/update.rs](../capture/src/update.rs) 读取 `https://update.orivo.top/probedock/manifest.json` 与同名 `.sig`，用内置公钥验证 Ed25519 签名后分段下载并核对 SHA-256。安装前经 `POST /api/shutdown` 让后台服务断开硬件并退出（有编译、烧录任务时返回 409）；[installer.nsh](../src-tauri/installer.nsh) 把仍被 MCP 进程占用的 `trace-capture.exe` 改名挪开。`daemon_is_ready()` 发现后台服务版本较旧且空闲时会让它退出，由新版接替。
    - 为避免重打包兼容性问题，[tauri.conf.json](../src-tauri/tauri.conf.json) 中配置了原生对话框、WebView2 CSP 与 `ProbeDock.html` 资源打包。
 3. **前端工作台（`src/`）**：
    - [main.tsx](../src/main.tsx)：顶层连接栏、可折叠动作条、左右悬浮覆盖配置/检查器抽屉、`MemoLogRow` + 虚拟化 `LogStreamPane`（前缀和偏移 + 行高缓存 + `ResizeObserver` 护栏 + 按当前视图剪枝 `filterRows` + 链式非重入轮询 + 首帧 `tail=1000`）、`↗ 发送` / `↙ 接收` 行标记、以及右上角自动消退通知栈。
@@ -57,7 +58,7 @@
 
 ### 状态、日志与会话
 - `GET /`：返回内置单文件网页版 `ProbeDock.html`
-- `GET /api/status`（可选 `?refresh=1`）：返回环境探测、配置、探针、RTT 通道与当前 Epoch
+- `GET /api/status`（可选 `?refresh=1`）：返回环境探测、配置、探针、RTT 通道、服务版本 `version` 与当前 Epoch
 - `GET /api/ports` / `GET /api/probes`：枚举可用串口 / 在线探针
 - `GET /api/logs`：按游标读取日志（支持 `after`, `session`, `limit`, `tail`, `epoch`, `source`, `device`, `channel`, `contains`, `raw`, `compact`）
 - `GET /api/logs/summarize` / `GET /api/logs/compare`：日志模板汇总与跨 Epoch 对比
@@ -68,6 +69,7 @@
 - `POST /api/jlink/connect` / `POST /api/jlink/disconnect`：单独连接或断开 J-Link / probe-rs 链路
 - `POST /api/uart/connect` / `POST /api/uart/disconnect` / `POST /api/uart/lines`：单独打开/关闭串口与控制 DTR/RTS
 - `POST /api/connect` / `POST /api/disconnect`：一键全连（一端失败返回 `partial_warning` 不阻断另一端）或全断
+- `POST /api/shutdown`：断开全部硬件并退出服务，供软件更新使用；正在编译或烧录时返回 409
 - `POST /api/send` / `POST /api/framing`：发送 RTT/UART 数据与在线切换 `line`/`raw` 帧模式
 - `GET /api/capabilities`（可选 `?device=`）：各设备的功能清单、替代办法与推荐步骤
 - `GET /api/devices` / `POST /api/devices`：列出设备；添加、切换、改名或删除

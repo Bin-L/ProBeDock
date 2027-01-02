@@ -9,6 +9,8 @@ probe-rs-backend = ["dep:probe-rs", "dep:probe-rs-espressif"]
 
 [dependencies]
 addr2line = "0.24"
+base64 = "0.22"
+ed25519-dalek = "2"
 encoding_rs = "0.8"
 gimli = "0.31"
 libloading = "0.8"
@@ -21,8 +23,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 svd-parser = "0.14"
+ureq = { version = "3.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+# 在线更新用系统自带的 TLS、证书和代理设置。
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "win-system-proxy"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_Communication",
     "Win32_Devices_DeviceAndDriverInstallation",

@@ -16,6 +16,7 @@ pub mod probe;
 pub mod progress;
 pub mod protection;
 pub mod svd;
+pub mod update;
 
 use build::{
     build_project, detect_project_kind, inspect_project, shell_command,
@@ -2772,6 +2773,13 @@ impl Daemon {
         self.release_link(Link::Uart);
     }
 
+    /// 断开全部硬件，准备退出。正在编译或烧录时拒绝；成功后不再接受新任务。
+    fn prepare_shutdown(&self) -> Result<(), String> {
+        std::mem::forget(self.lock_job()?);
+        self.disconnect_all();
+        Ok(())
+    }
+
     pub fn set_uart_lines(&self, dtr: Option<bool>, rts: Option<bool>) -> Result<Value, String> {
         let cur = self.uart.status();
         let next_dtr = dtr.unwrap_or(cur.dtr);
@@ -4466,6 +4474,7 @@ fn route_http(
             let refresh = params.get("refresh").is_some_and(|v| v == "1" || v == "true");
             let mut status = daemon.status_json_with_refresh(refresh);
             status["http_auth"] = json!(1);
+            status["version"] = json!(update::VERSION);
             json_ok(status)
         }
         ("GET", "/api/ports") => json_ok(json!({ "ports": list_serial_ports() })),
@@ -4639,6 +4648,18 @@ fn route_http(
                 Err(e) => json_err("400 Bad Request", e),
             },
             Err(e) => json_err("400 Bad Request", e),
+        },
+        // 更新软件前用：释放硬件并退出，新版本随后接管。
+        ("POST", "/api/shutdown") => match daemon.prepare_shutdown() {
+            Ok(()) => {
+                thread::spawn(|| {
+                    // 留出时间把应答发回去。
+                    thread::sleep(Duration::from_millis(300));
+                    std::process::exit(0);
+                });
+                json_ok(json!({ "ok": true }))
+            }
+            Err(e) => json_err("409 Conflict", e),
         },
         ("POST", "/api/target/reset") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
@@ -4996,10 +5017,49 @@ pub fn fetch(after: u64) -> io::Result<Value> {
 
 pub fn daemon_is_ready(timeout: Duration) -> io::Result<bool> {
     match http_request("GET", "/api/status", None, timeout) {
-        Ok(status) if status["http_auth"].as_u64() == Some(1) => Ok(true),
+        Ok(status) if status["http_auth"].as_u64() == Some(1) => {
+            // 更新后旧服务可能还在运行。空闲时让它退出，由调用者启动新版；正在编译或烧录时先沿用。
+            let outdated = status["version"].as_str().is_none_or(|v| update::is_newer(update::VERSION, v));
+            if outdated && status["job"].is_null() {
+                stop_daemon()?;
+                return Ok(false);
+            }
+            Ok(true)
+        }
         Ok(_) => Err(io::Error::other("本机仍在运行旧版采集服务，请关闭旧版后重试")),
         Err(_) => Ok(false),
     }
+}
+
+/// 让后台采集服务退出，并等它真正停下。没有在运行时直接返回。
+pub fn stop_daemon() -> io::Result<()> {
+    let running = || TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, PORT).into(), Duration::from_millis(300)).is_ok();
+    if !running() {
+        return Ok(());
+    }
+    if let Err(e) = http_request("POST", "/api/shutdown", Some(&json!({})), Duration::from_secs(10)) {
+        let status = http_request("GET", "/api/status", None, Duration::from_secs(3)).unwrap_or_default();
+        if !status["version"].is_null() {
+            return Err(e);
+        }
+        // 0.0.3 及更早的服务没有退出接口，只能结束进程；不能结束自己（MCP 也是这个程序）。
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/FI", "IMAGENAME eq trace-capture.exe", "/FI"])
+                .arg(format!("PID ne {}", std::process::id()))
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output();
+        }
+    }
+    for _ in 0..30 {
+        if !running() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(io::Error::other("旧的后台采集服务没有退出，请在任务管理器里结束 trace-capture.exe 后重试"))
 }
 
 pub fn ensure_daemon_running() -> io::Result<()> {

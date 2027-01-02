@@ -412,3 +412,11 @@ export interface TargetDiagnosis {
   exception_lr_location: ResolvedLocation | null;
   stack_backtrace: { slot: string; location: ResolvedLocation }[];
 }
+
+export interface UpdateInfo {
+  current: string;
+  /** false 为免安装版。 */
+  installed: boolean;
+  /** 比当前新的版本；已是最新时为 null。 */
+  release: { version: string; notes: string; published_at: string; size: number } | null;
+}

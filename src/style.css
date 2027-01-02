@@ -491,6 +491,15 @@ textarea:focus-visible {
   color: var(--ok);
 }
 
+.update-notes {
+  white-space: pre-line;
+}
+
+.update-progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
 .hint-line.err {
   color: var(--err);
 }

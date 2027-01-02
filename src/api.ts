@@ -14,6 +14,7 @@ import type {
   SvdPeripheralSummary,
   TargetDiagnosis,
   UnifiedProjectInfo,
+  UpdateInfo,
 } from "./types";
 
 type Desktop = { core: { invoke<T>(name: string, args?: object): Promise<T> } };
@@ -513,6 +514,11 @@ export const api = {
       }),
     });
   },
+
+  // 在线更新只在桌面端提供；浏览器页面由采集服务托管，随软件一起更新。
+  checkUpdate: () => window.__TAURI__!.core.invoke<UpdateInfo>("update_check"),
+  updateProgress: () => window.__TAURI__!.core.invoke<number>("update_progress"),
+  installUpdate: () => window.__TAURI__!.core.invoke<void>("update_install"),
 
   async targetPower(action: "on" | "off" | "cycle"): Promise<unknown> {
     if (isDesktop()) {

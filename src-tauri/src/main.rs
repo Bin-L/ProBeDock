@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod update;
+
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -13,6 +15,9 @@ fn daemon_recordings_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn ensure_daemon(app: &tauri::AppHandle) -> Result<(), String> {
+    if update::installing() {
+        return Err("正在安装更新".into());
+    }
     if trace_capture::daemon_is_ready(Duration::from_millis(500)).map_err(|e| e.to_string())? {
         return Ok(());
     }
@@ -827,7 +832,10 @@ fn main() {
             list_sessions,
             read_session_file,
             mark_session,
-            pick_path
+            pick_path,
+            update::update_check,
+            update::update_progress,
+            update::update_install
         ])
         .run(tauri::generate_context!())
         .expect("desktop runtime");
