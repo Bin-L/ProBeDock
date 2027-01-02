@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src/probedock-icon.png" alt="ProbeDock Icon" width="84" />
+  <img src="src-tauri/icons/icon.svg" alt="ProbeDock" width="84" height="84" />
 </p>
 
 # ProbeDock
@@ -127,6 +127,10 @@ args = ["--mcp"]
 ---
 
 ## 从源码构建与测试
+
+### 应用图标
+
+D 组的标准母版为 `src-tauri/icons/icon.svg`，16、24 px 使用 `icon-small.svg`。更新图标时同步目录内的 PNG 和七档 Windows ICO，以及 `src/probedock-icon.png`（64 px）。后者供网页标签和单文件离线版使用，更新后运行 `npm run build` 重新嵌入。
 
 ### 环境依赖
 - **Node.js** >= 22.12（前端构建与 `node --test` 单测）
