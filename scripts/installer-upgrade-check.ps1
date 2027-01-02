@@ -2,7 +2,45 @@
 # 用法：installer-upgrade-check.ps1 -Setup <安装包> -Dir <已安装目录> -Version <版本> -OutDir <截图目录>
 param([string]$Setup, [string]$Dir, [string]$Version, [string]$OutDir)
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Win {
+  delegate bool EnumProc(IntPtr h, IntPtr p);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, EnumProc f, IntPtr p);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, StringBuilder l, uint f, uint ms, out IntPtr r);
+  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint ms, out IntPtr r);
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  // 窗口里可见控件的文字。
+  public static Dictionary<IntPtr, string> Texts(IntPtr top) {
+    var found = new Dictionary<IntPtr, string>();
+    EnumChildWindows(top, (h, p) => {
+      var text = new StringBuilder(1024);
+      IntPtr r;
+      if (IsWindowVisible(h)) SendMessageTimeoutW(h, 0x000D, (IntPtr)text.Capacity, text, 2, 1000, out r);
+      if (text.Length > 0) found[h] = text.ToString();
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static bool Checked(IntPtr h) {
+    IntPtr r;
+    SendMessageTimeoutW(h, 0x00F0, IntPtr.Zero, IntPtr.Zero, 2, 1000, out r);
+    return r == (IntPtr)1;
+  }
+  // 每一页的“下一步 / 安装 / 完成”都是 1 号按钮，安装过程中不可点。
+  public static bool ClickNext(IntPtr top) {
+    var b = GetDlgItem(top, 1);
+    return b != IntPtr.Zero && IsWindowEnabled(b) && IsWindowVisible(b) && PostMessageW(b, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+  }
+}
+'@
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 function Save-Shot($name) {
@@ -20,27 +58,26 @@ Set-ItemProperty $key DisplayVersion '0.0.1'
 Set-ItemProperty $key UpgradeCheck 'kept'
 Set-Content (Join-Path $Dir 'ProbeDock.html') 'old'
 
-$automation = [Windows.Automation.AutomationElement]
 $p = Start-Process $Setup -PassThru
 $checked = $false
-$end = (Get-Date).AddSeconds(120)
+$last = ''
+$end = (Get-Date).AddSeconds(90)
 try {
   while (-not $p.HasExited) {
-    if ((Get-Date) -gt $end) { throw '安装没有在 120 秒内完成' }
+    if ((Get-Date) -gt $end) { throw "安装没有在 90 秒内完成，停在：$last" }
     Start-Sleep -Milliseconds 800
     $p.Refresh()
     if ($p.HasExited -or $p.MainWindowHandle -eq 0) { continue }
-    try { $all = @($automation::FromHandle($p.MainWindowHandle).FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)) } catch { continue }
-    $radio = $all | Where-Object { $_.Current.Name -eq '直接覆盖安装' } | Select-Object -First 1
+    $texts = [Win]::Texts($p.MainWindowHandle)
+    $page = ($texts.Values | Select-Object -Unique) -join ' | '
+    if ($page -ne $last) { "页面：$page"; $last = $page }
+    $radio = $texts.Keys | Where-Object { $texts[$_] -eq '直接覆盖安装' } | Select-Object -First 1
     if ($radio -and -not $checked) {
       Save-Shot 'installer'
-      "升级页面：$(($all | ForEach-Object { $_.Current.Name } | Where-Object { $_ } | Select-Object -Unique) -join ' | ')"
-      if (-not $radio.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) { throw '默认没有选中直接覆盖安装' }
+      if (-not [Win]::Checked($radio)) { throw '默认没有选中直接覆盖安装' }
       $checked = $true
     }
-    # 每一页的“下一步 / 安装 / 完成”都是 1 号按钮，安装过程中不可点。
-    $next = $all | Where-Object { $_.Current.AutomationId -eq '1' -and $_.Current.IsEnabled } | Select-Object -First 1
-    if ($next) { try { $next.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {} }
+    [Win]::ClickNext($p.MainWindowHandle) | Out-Null
   }
 } catch {
   Save-Shot 'installer-failed'
