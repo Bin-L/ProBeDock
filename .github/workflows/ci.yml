@@ -118,6 +118,11 @@ jobs:
           if (-not $status) { throw '更新后软件没有自动重新打开' }
           "更新后版本：$($status.version)"
           Stop-Process -Name ProbeDock, trace-capture -Force
+
+          # 手动双击安装包升级。
+          Start-Sleep 2
+          ./scripts/installer-upgrade-check.ps1 -Setup $setup[0].FullName -Dir $dir -Version $version -OutDir ui-shots
+          Stop-Process -Name ProbeDock, trace-capture -Force -ErrorAction Ignore
       - uses: actions/upload-artifact@v4
         if: always()
         with:

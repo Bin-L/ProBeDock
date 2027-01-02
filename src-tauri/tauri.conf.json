@@ -1,6 +1,6 @@
 {
   "productName": "ProbeDock",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "identifier": "local.tracebench.desktop",
   "build": {
     "beforeDevCommand": "npm run capture && npm run dev",
@@ -36,7 +36,13 @@
     ],
     "windows": {
       "nsis": {
-        "installerHooks": "installer.nsh"
+        "installerHooks": "installer.nsh",
+        "languages": [
+          "SimpChinese"
+        ],
+        "customLanguageFiles": {
+          "SimpChinese": "installer/SimpChinese.nsh"
+        }
       }
     },
     "resources": {
