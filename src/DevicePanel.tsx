@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { nextDeviceNames, type DeviceAction } from "./devices";
 import type { AppConfig, DeviceSummary } from "./types";
+import { Section } from "./ui";
 
 /** 顶部栏的设备切换。没有添加设备时不显示，单设备用法与以前一样。 */
 export function DeviceTabs({ devices, disabled, onSwitch }: {
@@ -17,7 +18,7 @@ export function DeviceTabs({ devices, disabled, onSwitch }: {
           <button
             key={d.name}
             type="button"
-            className={`btn xs ${d.active ? "active" : ""}`}
+            className={`btn ${d.active ? "active" : ""}`}
             aria-pressed={d.active}
             disabled={disabled && !d.active}
             title={`${d.device ?? "未设置芯片"}${links ? ` · 正在使用${links}` : ""}`}
@@ -53,19 +54,19 @@ export function DeviceManager({ config, devices, disabled, onAction }: {
   };
 
   return (
-    <section className="drawer-card">
-      <div className="card-head">
-        <span className="card-title">产品里的设备</span>
-        {!adding && (
-          <button type="button" className="btn xs" disabled={disabled} onClick={openAdd}>
-            添加设备
+    <Section
+      title={first ? "多颗芯片" : "产品里的芯片"}
+      actions={
+        !adding && (
+          <button type="button" className="btn" disabled={disabled} onClick={openAdd}>
+            添加
           </button>
-        )}
-      </div>
-
+        )
+      }
+    >
       {first && !adding && (
-        <div className="hint-line">
-          一块板子上有多颗芯片时（如 ESP32-S3 + STM32），可以分别添加，各自保存工程、芯片和连接方式。
+        <div className="hint">
+          板子上不止一颗芯片（如 ESP32-S3 + STM32）时在这里添加，各自保存工程和连接方式，日志也会分开标注。
         </div>
       )}
 
@@ -89,10 +90,10 @@ export function DeviceManager({ config, devices, disabled, onAction }: {
               autoFocus
               onChange={(e) => setNewName(e.target.value)}
             />
-            <button type="submit" className="btn xs primary" disabled={disabled || !newName.trim()}>
+            <button type="submit" className="btn primary" disabled={disabled || !newName.trim()}>
               确定
             </button>
-            <button type="button" className="btn xs" onClick={() => setRenaming(null)}>
+            <button type="button" className="btn" onClick={() => setRenaming(null)}>
               取消
             </button>
           </form>
@@ -100,15 +101,15 @@ export function DeviceManager({ config, devices, disabled, onAction }: {
           <div key={d.name} className="device-row">
             <span className="device-row-name">
               <strong>{d.name}</strong>
-              {d.active && <span className="hint-line ok">当前</span>}
-              <span className="hint-line">
+              {d.active && <span className="hint ok">当前</span>}
+              <span className="hint">
                 {d.device ?? "未设置芯片"}
                 {d.uart_port ? ` · ${d.uart_port}` : ""}
               </span>
             </span>
             <button
               type="button"
-              className="btn xs"
+              className="btn"
               disabled={disabled}
               onClick={() => {
                 setNewName(d.name);
@@ -120,7 +121,7 @@ export function DeviceManager({ config, devices, disabled, onAction }: {
             {devices.length > 1 && (
               <button
                 type="button"
-                className="btn xs"
+                className="btn"
                 disabled={disabled}
                 onClick={() => {
                   if (window.confirm(`删除设备「${d.name}」的设置？工程文件和固件不受影响。`)) {
@@ -168,20 +169,20 @@ export function DeviceManager({ config, devices, disabled, onAction }: {
               onChange={(e) => setName(e.target.value)}
             />
           </div>
-          <div className="toolbar-row">
+          <div className="row">
             <button
               type="submit"
-              className="btn xs primary"
+              className="btn primary"
               disabled={disabled || !name.trim() || (first && !currentName.trim())}
             >
-              添加并切换
+              添加
             </button>
-            <button type="button" className="btn xs" onClick={() => setAdding(false)}>
+            <button type="button" className="btn" onClick={() => setAdding(false)}>
               取消
             </button>
           </div>
         </form>
       )}
-    </section>
+    </Section>
   );
 }

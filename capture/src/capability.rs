@@ -442,7 +442,7 @@ pub fn refuse(f: &Facts<'_>, path: &str, mode: Option<&str>) -> Option<String> {
     }
     // ESP32 平时只开串口，调试器要单独接上；直接报“未连接”看不出该怎么做。
     (is_esp(f) && !f.probe_connected && x.needs.contains(&"probe")).then(|| {
-        format!("{chip} 的调试器还没有接上：connect(attach_debugger=true)，或在界面点「连接调试器」。{}", jtag_wiring(f))
+        format!("{chip} 的调试器还没有接上：connect(attach_debugger=true)，或在界面的「调试器」旁点「连接」。{}", jtag_wiring(f))
     })
 }
 

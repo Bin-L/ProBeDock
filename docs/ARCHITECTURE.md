@@ -41,7 +41,10 @@
    - **在线更新**：[update.rs](../src-tauri/src/update.rs) 提供界面命令，[capture/src/update.rs](../capture/src/update.rs) 读取 `https://update.orivo.top/probedock/manifest.json` 与同名 `.sig`，用内置公钥验证 Ed25519 签名后分段下载并核对 SHA-256。安装前经 `POST /api/shutdown` 让后台服务断开硬件并退出（有编译、烧录任务时返回 409）；[installer.nsh](../src-tauri/installer.nsh) 把仍被 MCP 进程占用的 `trace-capture.exe` 改名挪开。`daemon_is_ready()` 发现后台服务版本较旧且空闲时会让它退出，由新版接替。
    - 为避免重打包兼容性问题，[tauri.conf.json](../src-tauri/tauri.conf.json) 中配置了原生对话框、WebView2 CSP 与 `ProbeDock.html` 资源打包。
 3. **前端工作台（`src/`）**：
-   - [main.tsx](../src/main.tsx)：顶层连接栏、可折叠动作条、左右悬浮覆盖配置/检查器抽屉、`MemoLogRow` + 虚拟化 `LogStreamPane`（前缀和偏移 + 行高缓存 + `ResizeObserver` 护栏 + 按当前视图剪枝 `filterRows` + 链式非重入轮询 + 首帧 `tail=1000`）、`↗ 发送` / `↙ 接收` 行标记、以及右上角自动消退通知栈。
+   - [workbench.tsx](../src/workbench.tsx)：`useWorkbench()` 集中全部状态与操作（轮询、连接、编译烧录、日志筛选、自动保存），界面组件只负责展示；[workbenchRules.ts](../src/workbenchRules.ts) 是可单测的判断规则。设置改动 400ms 后自动保存，文本框等失去焦点再存；录制空间上限会删除旧文件，由「应用」按钮触发。
+   - [Shell.tsx](../src/Shell.tsx)：左侧导航、顶栏、状态栏和停靠在日志旁的面板；[DevicePane.tsx](../src/DevicePane.tsx)、[ProjectPane.tsx](../src/ProjectPane.tsx)、[DebugPane.tsx](../src/DebugPane.tsx) 是三个面板，[SettingsPage.tsx](../src/SettingsPage.tsx) 是设置页。
+   - [LogWorkspace.tsx](../src/LogWorkspace.tsx)：日志工具栏、各栏的连接控制、发送栏和首次使用引导；[LogPane.tsx](../src/LogPane.tsx)：虚拟化日志列表（前缀和偏移 + 行高缓存 + `ResizeObserver`），首帧读 `tail=1000`。
+   - [UpdatePanel.tsx](../src/UpdatePanel.tsx)：更新状态与「关于与更新」。CI 用 [desktop-smoke.mjs](../scripts/desktop-smoke.mjs) 打开安装后的真实界面，核对状态栏版本并截图。
    - [WaveformDock.tsx](../src/WaveformDock.tsx) & [plotUtils.ts](../src/plotUtils.ts)：Canvas 多通道示波器渲染引擎，支持 `叠加 / 分轨 / 共享Y轴` 三模式、图例悬停高亮、`全显` 一键恢复、平直线防遮挡错开、不可变 `frozenSamples` 暂停快照（跨 `4000` 点环形淘汰依然定格并精确计数）、零分配 `summarizeTelemetrySeries`，以及 `collectChannelPoints` 对窗口外孤立单点的过滤；横轴可在真实时间与样本序号间切换。
    - [DevicePanel.tsx](../src/DevicePanel.tsx) & [devices.ts](../src/devices.ts)：设备切换标签与设备管理卡片。
    - [projectConfig.ts](../src/projectConfig.ts)：换工程时清空旧工程的目标、芯片、RTT 地址、SVD 与固件路径。执行编译、烧录、连接前先提交界面配置，AI 端修改配置后界面自动跟随。

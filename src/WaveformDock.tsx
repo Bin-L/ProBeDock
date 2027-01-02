@@ -723,7 +723,7 @@ export function WaveformDock({
     <section className="wave-dock" aria-label="实时波形绘图">
       <div className="wave-head">
         <div className="wave-legend">
-          <span className="status-pill">
+          <span className="row">
             <span className={`dot ${paused ? "warn" : "ok"}`} />
             {paused
               ? `冻结看图${pendingNewCount > 0 ? ` · 后台+${pendingNewCount}` : ""}`
@@ -752,14 +752,14 @@ export function WaveformDock({
                 />
                 <span>{s.name}:</span>
                 <strong>{formatAxisNum(dispVal)}</strong>
-                {!hidden && !inWin && <span className="hint-line">无窗口点</span>}
+                {!hidden && !inWin && <span className="hint">无窗口点</span>}
               </button>
             );
           })}
           {hiddenChannels.size > 0 && (
             <button
               type="button"
-              className="btn xs"
+              className="btn"
               onClick={() => setHiddenChannels(new Set())}
               title="恢复显示所有隐藏的波形通道"
             >
@@ -768,11 +768,11 @@ export function WaveformDock({
           )}
         </div>
 
-        <div className="toolbar-row">
+        <div className="row">
           <div className="tablist" role="group" aria-label="鼠标拖拽模式">
             <button
               type="button"
-              className="btn xs"
+              className="btn"
               aria-pressed={dragTool === "zoom"}
               onClick={() => setDragTool("zoom")}
               title="左键框选局部放大（Shift+拖拽平移）"
@@ -781,7 +781,7 @@ export function WaveformDock({
             </button>
             <button
               type="button"
-              className="btn xs"
+              className="btn"
               aria-pressed={dragTool === "pan"}
               onClick={() => setDragTool("pan")}
               title="左键拖拽左右平移（Shift+拖拽框选）"
@@ -801,7 +801,7 @@ export function WaveformDock({
               <button
                 key={k}
                 type="button"
-                className="btn xs"
+                className="btn"
                 aria-pressed={scaleMode === k}
                 onClick={() => {
                   setScaleMode(k);
@@ -816,7 +816,7 @@ export function WaveformDock({
 
           <button
             type="button"
-            className="btn xs"
+            className="btn"
             aria-pressed={timeAxis}
             onClick={() => setTimeAxis((v) => !v)}
             title="时间轴：横向间距反映真实时间，断流会显示为空档；关闭后每个样本等距排列"
@@ -825,7 +825,7 @@ export function WaveformDock({
           </button>
 
           <select
-            className="compact-select xs"
+            className="select-input auto"
             aria-label="可视采样点数"
             value={windowLen}
             onChange={(e) => {
@@ -843,7 +843,7 @@ export function WaveformDock({
 
           <button
             type="button"
-            className="btn xs"
+            className="btn"
             disabled={followLive && !paused && !xRange && !yRange}
             onClick={resetAutoFit}
             title="回到最新波形并自适应量程（也可双击画布）"
@@ -853,7 +853,7 @@ export function WaveformDock({
 
           <button
             type="button"
-            className={`btn xs ${paused ? "primary" : ""}`}
+            className={`btn ${paused ? "primary" : ""}`}
             aria-pressed={paused}
             onClick={togglePause}
             title="暂停画面方便查看细节，后台持续采集不丢数"
@@ -863,7 +863,7 @@ export function WaveformDock({
 
           <button
             type="button"
-            className="btn xs"
+            className="btn"
             aria-pressed={showTable}
             onClick={() => setShowTable((v) => !v)}
           >
@@ -871,7 +871,7 @@ export function WaveformDock({
           </button>
           <button
             type="button"
-            className="btn xs"
+            className="btn"
             disabled={plotSamples.length === 0}
             onClick={exportCsv}
           >
@@ -879,7 +879,7 @@ export function WaveformDock({
           </button>
           <button
             type="button"
-            className="btn xs"
+            className="btn"
             onClick={() => {
               resetAutoFit();
               onClear();
@@ -887,7 +887,7 @@ export function WaveformDock({
           >
             清空
           </button>
-          <button type="button" className="btn xs" onClick={onClose}>
+          <button type="button" className="btn" onClick={onClose}>
             收起
           </button>
         </div>
@@ -933,7 +933,7 @@ export function WaveformDock({
 
       {showTable && displayStats.length > 0 && (
         <table className="wave-stats-table mono">
-          <caption className="visually-hidden">遥测通道实时统计数值表</caption>
+          <caption className="sr-only">遥测通道实时统计数值表</caption>
           <thead>
             <tr>
               <th scope="col">通道</th>

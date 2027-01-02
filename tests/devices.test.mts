@@ -44,7 +44,7 @@ test("device names compare case-insensitively", () => {
 
 test("debug buttons need the probe to be on this chip", () => {
   const base = { esp: true, probeConnected: false, multiDevice: true, probeDevice: null, activeDevice: "S3" };
-  assert.match(coreDebugBlocked(base) ?? "", /连接调试器/);
+  assert.match(coreDebugBlocked(base) ?? "", /「调试器」旁点「连接」/);
   assert.equal(coreDebugBlocked({ ...base, probeConnected: true, probeDevice: "S3" }), undefined);
   assert.match(coreDebugBlocked({ ...base, probeConnected: true, probeDevice: "H563" }) ?? "", /H563/);
   // 单设备、非 ESP32：保持可点，由守护进程给出具体错误。

@@ -81,6 +81,8 @@ jobs:
           foreach ($f in 'ProbeDock.exe', 'trace-capture.exe', 'ProbeDock.html') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "安装后缺少 $f" }
           }
+          # 开启界面调试端口，供下面检查真实界面。
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
           # 采集服务由界面加载后拉起，能查到状态说明界面确实运行了。
           $app = Start-Process (Join-Path $dir 'ProbeDock.exe') -PassThru
           $status = $null
@@ -92,6 +94,9 @@ jobs:
           $app.Refresh()
           "窗口：$($app.MainWindowTitle)"
           "服务：$((Get-Process trace-capture).Path)"
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          node scripts/desktop-smoke.mjs $version ui-shots
+          if ($LASTEXITCODE -ne 0) { throw '桌面界面检查没有通过' }
 
           # 在线更新：软件、后台服务和 AI 工具的 MCP 进程都开着时覆盖安装。
           $exe = Join-Path $dir 'trace-capture.exe'
@@ -116,6 +121,13 @@ jobs:
           if (-not $status) { throw '更新后软件没有自动重新打开' }
           "更新后版本：$($status.version)"
           Stop-Process -Name ProbeDock, trace-capture -Force
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-shots
+          path: ui-shots
+          if-no-files-found: ignore
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: ProbeDock-Setup

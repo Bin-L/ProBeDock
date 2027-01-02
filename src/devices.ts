@@ -43,7 +43,7 @@ export function coreDebugBlocked(s: {
     return `调试器正连接「${s.probeDevice}」`;
   }
   return s.esp && !s.probeConnected
-    ? "请先点「连接调试器」。S3 / C3 / C6 等用芯片自带的 USB 口即可；只看日志和烧录不需要"
+    ? "请先在日志区的「调试器」旁点「连接」。S3 / C3 / C6 等用芯片自带的 USB 口即可；只看日志和烧录不需要"
     : undefined;
 }
 
