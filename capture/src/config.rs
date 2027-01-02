@@ -65,9 +65,210 @@ pub struct AppConfig {
     /// 录制目录总大小上限 (MB)，超出时删除最旧的录制；0 表示不自动删除。
     pub recordings_max_mb: u64,
     pub last_build: Option<LastBuild>,
+    /// 构建工具链；留空为自动识别。
+    pub toolchain: Option<String>,
+    /// ESP32 串口烧录波特率。
+    pub flash_baud: u32,
+    /// 手动指定的 ESP-IDF 目录；留空为自动查找。
+    pub idf_path: Option<String>,
+    /// 同一产品里的多个设备（如主控 ESP32-S3 + STM32）。为空表示单设备。
+    /// 当前设备的设置以上面的字段为准，它在这里的副本只在切换时更新。
+    pub devices: Vec<DeviceProfile>,
+    pub active_device: Option<String>,
+}
+
+macro_rules! device_profile {
+    ($($field:ident: $ty:ty),* $(,)?) => {
+        /// 一个设备自己的工程、芯片与连接设置。其余设置（工具路径、录制等）所有设备共用。
+        #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct DeviceProfile {
+            pub name: String,
+            $(pub $field: $ty,)*
+        }
+
+        impl DeviceProfile {
+            pub fn capture(name: &str, cfg: &AppConfig) -> Self {
+                Self { name: name.to_owned(), $($field: cfg.$field.clone(),)* }
+            }
+
+            fn apply(&self, cfg: &mut AppConfig) {
+                $(cfg.$field = self.$field.clone();)*
+                cfg.active_device = Some(self.name.clone());
+            }
+        }
+    };
+}
+
+device_profile! {
+    toolchain: Option<String>,
+    project_path: Option<String>,
+    target_name: Option<String>,
+    device: Option<String>,
+    interface: String,
+    speed_khz: u32,
+    probe_serial: Option<String>,
+    probe_backend: String,
+    rtt_mode: String,
+    rtt_telnet_port: u16,
+    rtt_address: Option<String>,
+    rtt_framing: String,
+    uart_port: Option<String>,
+    uart_baud: u32,
+    uart_data_bits: u8,
+    uart_parity: String,
+    uart_stop_bits: u8,
+    uart_dtr: bool,
+    uart_rts: bool,
+    uart_flow_control: String,
+    uart_framing: String,
+    flash_baud: u32,
+    svd_path: Option<String>,
+    power_cycle_cmd: Option<String>,
+    custom_build_cmd: Option<String>,
+    custom_firmware_path: Option<String>,
+    no_auto_halt: bool,
+    auto_unlock_protection: bool,
+    auto_lock_protection: bool,
+    last_build: Option<LastBuild>,
+}
+
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 impl AppConfig {
+    pub fn is_active(&self, name: &str) -> bool {
+        self.active_device.as_deref().is_some_and(|a| same_name(a, name))
+    }
+
+    /// 以某个设备的视角看配置。`None`、当前设备或找不到时返回当前设置。
+    pub fn view(&self, name: Option<&str>) -> Self {
+        let mut out = self.clone();
+        if let Some(n) = name.filter(|n| !self.is_active(n)) {
+            if let Some(p) = self.devices.iter().find(|d| same_name(&d.name, n)) {
+                p.apply(&mut out);
+            }
+        }
+        out.normalized()
+    }
+
+    /// 把当前设置写回当前设备的档案。
+    fn stash_active(&mut self) {
+        if let Some(name) = self.active_device.clone() {
+            let fresh = DeviceProfile::capture(&name, self);
+            if let Some(slot) = self.devices.iter_mut().find(|d| same_name(&d.name, &name)) {
+                *slot = fresh;
+            }
+        }
+    }
+
+    /// 更新某个设备的设置；它可能已经不是当前设备。
+    pub fn store_for(&mut self, name: Option<&str>, settings: &AppConfig) {
+        match name.filter(|n| !self.is_active(n)) {
+            Some(n) => {
+                if let Some(slot) = self.devices.iter_mut().find(|d| same_name(&d.name, n)) {
+                    *slot = DeviceProfile::capture(&slot.name, settings);
+                }
+            }
+            None if name.is_some() || self.active_device.is_none() => {
+                let (devices, active) = (std::mem::take(&mut self.devices), self.active_device.take());
+                *self = settings.clone();
+                (self.devices, self.active_device) = (devices, active);
+            }
+            None => {}
+        }
+    }
+
+    pub fn switch_device(&mut self, name: &str) -> Result<(), String> {
+        let found = self.devices.iter().find(|d| same_name(&d.name, name)).map(|d| d.name.clone());
+        let Some(found) = found else {
+            let names: Vec<&str> = self.devices.iter().map(|d| d.name.as_str()).collect();
+            return Err(if names.is_empty() {
+                format!("没有名为「{}」的设备，当前还没有添加设备", name.trim())
+            } else {
+                format!("没有名为「{}」的设备，现有设备：{}", name.trim(), names.join(" / "))
+            });
+        };
+        if !self.is_active(&found) {
+            self.stash_active();
+            *self = self.view(Some(&found));
+        }
+        Ok(())
+    }
+
+    fn checked_name(&self, raw: &str, except: Option<&str>) -> Result<String, String> {
+        let name = raw.trim();
+        if name.is_empty() || name.chars().count() > 20 || name.chars().any(char::is_control) {
+            return Err("设备名称应为 1–20 个字符".into());
+        }
+        let taken = self
+            .devices
+            .iter()
+            .any(|d| same_name(&d.name, name) && !except.is_some_and(|e| same_name(e, &d.name)));
+        if taken {
+            return Err(format!("已有名为「{name}」的设备"));
+        }
+        Ok(name.to_owned())
+    }
+
+    /// 添加设备并切换过去。第一次添加时，现有设置归入 `current_name`，不会丢失。
+    pub fn add_device(&mut self, name: &str, current_name: Option<&str>) -> Result<(), String> {
+        let name = self.checked_name(name, None)?;
+        let first = self.devices.is_empty();
+        if first {
+            let fallback = self.device.clone().filter(|d| !d.trim().is_empty());
+            let raw = current_name
+                .map(str::to_owned)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| fallback.map(|d| d.chars().take(20).collect()))
+                .unwrap_or_else(|| "设备 1".into());
+            let current = self.checked_name(&raw, None)?;
+            if same_name(&current, &name) {
+                return Err("两个设备不能同名".into());
+            }
+            self.devices.push(DeviceProfile::capture(&current, self));
+            self.active_device = Some(current);
+        }
+        let blank = AppConfig::default().normalized();
+        self.devices.push(DeviceProfile::capture(&name, &blank));
+        self.switch_device(&name)
+    }
+
+    pub fn rename_device(&mut self, old: &str, new: &str) -> Result<String, String> {
+        let new = self.checked_name(new, Some(old))?;
+        let active = self.is_active(old);
+        let slot = self
+            .devices
+            .iter_mut()
+            .find(|d| same_name(&d.name, old))
+            .ok_or_else(|| format!("没有名为「{}」的设备", old.trim()))?;
+        slot.name = new.clone();
+        if active {
+            self.active_device = Some(new.clone());
+        }
+        Ok(new)
+    }
+
+    pub fn remove_device(&mut self, name: &str) -> Result<(), String> {
+        let i = self
+            .devices
+            .iter()
+            .position(|d| same_name(&d.name, name))
+            .ok_or_else(|| format!("没有名为「{}」的设备", name.trim()))?;
+        if self.devices.len() == 1 {
+            return Err("至少要保留一个设备".into());
+        }
+        let was_active = self.is_active(name);
+        self.devices.remove(i);
+        if was_active {
+            self.active_device = None;
+            let next = self.devices[0].name.clone();
+            self.switch_device(&next)?;
+        }
+        Ok(())
+    }
+
     /// 旧版配置里的 RTT 地址和固件路径可能来自上一个工程的自动回填，无法与手填值区分。
     /// 有工程路径时两者都能重新推导，因此清掉；自定义命令模式依赖手填固件路径，予以保留。
     fn migrated(mut self) -> Self {
@@ -83,6 +284,22 @@ impl AppConfig {
 
     pub fn normalized(mut self) -> Self {
         self.config_version = CONFIG_VERSION;
+        let active_ok = self
+            .active_device
+            .as_deref()
+            .is_some_and(|a| self.devices.iter().any(|d| same_name(&d.name, a)));
+        if !active_ok {
+            self.active_device = None;
+            if let Some(first) = self.devices.first().cloned() {
+                first.apply(&mut self);
+            }
+        }
+        let blank = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        self.toolchain = blank(self.toolchain).filter(|t| !t.eq_ignore_ascii_case("auto"));
+        self.idf_path = blank(self.idf_path);
+        if !(9600..=4_000_000).contains(&self.flash_baud) {
+            self.flash_baud = 460_800;
+        }
         self.boot_banner_regex = self
             .boot_banner_regex
             .map(|s| s.trim().to_owned())
@@ -218,6 +435,49 @@ mod tests {
         assert_eq!(cfg.uart_data_bits, 8);
         assert_eq!(cfg.uart_parity, "N");
         assert_eq!(cfg.uart_stop_bits, 1);
+    }
+
+    #[test]
+    fn devices_keep_their_own_settings() {
+        let mut cfg = AppConfig {
+            device: Some("STM32F407ZG".into()),
+            project_path: Some("C:/fw/stm32.uvprojx".into()),
+            jlink_dir: Some("C:/SEGGER".into()),
+            ..Default::default()
+        }
+        .normalized();
+        cfg.add_device("主控 S3", Some("STM32")).unwrap();
+        assert_eq!(cfg.active_device.as_deref(), Some("主控 S3"));
+        assert_eq!((cfg.device.as_deref(), cfg.project_path.as_deref()), (None, None), "新设备不能继承旧工程");
+        assert_eq!(cfg.jlink_dir.as_deref(), Some("C:/SEGGER"), "工具路径所有设备共用");
+
+        cfg.uart_port = Some("COM7".into());
+        // 非当前设备的视角不影响当前设置。
+        let stm = cfg.view(Some("stm32"));
+        assert_eq!((stm.device.as_deref(), stm.uart_port), (Some("STM32F407ZG"), None));
+        assert_eq!(cfg.uart_port.as_deref(), Some("COM7"));
+
+        // 存盘再读，切换来回，双方设置都在。
+        let text = serde_json::to_string(&cfg).unwrap();
+        let mut cfg = serde_json::from_str::<AppConfig>(&text).unwrap().normalized();
+        cfg.switch_device("STM32").unwrap();
+        assert_eq!((cfg.device.as_deref(), cfg.uart_port.clone()), (Some("STM32F407ZG"), None));
+        cfg.switch_device("主控 s3").unwrap();
+        assert_eq!(cfg.uart_port.as_deref(), Some("COM7"));
+
+        // 连接期间用户切走了：结果写回原设备，不覆盖当前设备。
+        let mut late = cfg.view(Some("STM32"));
+        late.speed_khz = 1000;
+        cfg.store_for(Some("STM32"), &late);
+        assert_eq!((cfg.speed_khz, cfg.view(Some("STM32")).speed_khz), (4000, 1000));
+
+        assert!(cfg.add_device("stm32", None).is_err(), "不分大小写判重");
+        assert!(cfg.switch_device("没有").is_err());
+        cfg.rename_device("主控 S3", "S3").unwrap();
+        assert_eq!(cfg.active_device.as_deref(), Some("S3"));
+        cfg.remove_device("S3").unwrap();
+        assert_eq!((cfg.active_device.as_deref(), cfg.speed_khz), (Some("STM32"), 1000));
+        assert!(cfg.remove_device("STM32").is_err());
     }
 
     #[test]

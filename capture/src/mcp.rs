@@ -69,6 +69,31 @@ pub fn serve() -> io::Result<()> {
     Ok(())
 }
 
+const INSTRUCTIONS: &str = "ProbeDock builds, flashes and debugs microcontroller firmware on real hardware.\n\
+1. Start with get_capabilities: what is possible depends on the chip and the debug probe. Follow its recipes and cautions, and do not retry a feature marked support=no; use the alternative in its note.\n\
+2. ESP32 chips are built with ESP-IDF, flashed and observed over the serial port; they have no breakpoints, memory reads or diagnose_target here. Crash backtraces in the log are followed by a SYM line with function and source line.\n\
+3. STM32 / GD32 and other Cortex-M chips go through a debug probe. After a crash run diagnose_target before any reset, otherwise the evidence is lost.\n\
+4. On products with several chips pass device_name so that a command cannot reach the wrong chip.\n\
+5. Ask the user before anything that erases the whole chip or changes read protection or PRODUCT_STATE.";
+
+/// 多设备产品：给涉及具体芯片的工具统一加上可选的 `device_name`。
+fn add_device_name(tools: &mut [Value]) {
+    const SWITCH: &str = "Device to work on (see manage_devices). Switches to it first. Omit to use the current device.";
+    const CHECK: &str = "Expected device (see manage_devices). The call is refused if the connected link belongs to another device.";
+    const FILTER: &str = "Only logs from this device (see manage_devices).";
+    for tool in tools {
+        let desc = match tool["name"].as_str().unwrap_or_default() {
+            "inspect_project" | "connect" | "build_firmware" | "flash_and_run" | "set_framing" => SWITCH,
+            "target_control" | "send_input" | "diagnose_target" | "read_memory" | "write_memory" | "list_symbols"
+            | "read_variable" | "write_variable" | "list_peripherals" | "read_peripheral" | "debug_breakpoint"
+            | "debug_watchpoint" | "debug_step" | "wait_for_halt" | "swo_control" | "target_power" => CHECK,
+            "read_logs" | "wait_for_log" | "expect_logs" | "summarize_logs" | "compare_epochs" => FILTER,
+            _ => continue,
+        };
+        tool["inputSchema"]["properties"]["device_name"] = json!({"type": "string", "description": desc});
+    }
+}
+
 fn tools_schema() -> Value {
     let mut tools: Vec<Value> = Vec::new();
     let part1 = json!([
@@ -86,14 +111,40 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "inspect_project",
-                "description": "Inspect Keil (.uvprojx/.uvmpw), CMake (CMakeLists.txt), CMSIS-Toolbox (*.csolution.yml), IAR (*.ewp/*.eww), Rust (Cargo.toml) projects or an .elf/.axf firmware file.",
+                "description": "Inspect Keil (.uvprojx/.uvmpw), CMake (CMakeLists.txt), ESP-IDF (ESP32 family), CMSIS-Toolbox (*.csolution.yml), IAR (*.ewp/*.eww), Rust (Cargo.toml) projects or an .elf/.axf firmware file.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Path to project file, directory, or .axf/.elf binary."},
-                        "toolchain": {"type": "string", "enum": ["auto", "keil", "keil_uvmpw", "cmake", "cbuild", "iar", "cargo", "custom"]}
+                        "toolchain": {"type": "string", "enum": ["auto", "keil", "keil_uvmpw", "cmake", "esp_idf", "cbuild", "iar", "cargo", "custom"]}
                     },
                     "required": ["path"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "get_capabilities",
+                "description": "What works and what does not on each chip of the current setup, with the recommended way to reach common goals (verify a change, find a crash, explain a reboot loop, inspect state, multi-chip communication). Takes the chip family, debug probe, project and live connections into account: e.g. ESP32 has no breakpoints or memory access here and is debugged through serial logs with automatic source-line decoding, while SWO needs a J-Link. Call this before choosing a debugging approach and after switching chip or probe. `support` is yes / limited / no; when it is no, `note` names the alternative. Also lists cautions that must be respected.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "device_name": {"type": "string", "description": "Only this device (see manage_devices). Omit for all devices."}
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "manage_devices",
+                "description": "Manage the chips of a multi-MCU product (e.g. an ESP32-S3 plus an STM32 on one board). Each device keeps its own project, chip, probe and serial settings. One probe link and one UART link can be open at the same time and may belong to different devices. Other tools accept device_name: connect/build/flash switch to that device first; memory, variable, debug and reset tools refuse to run if the link belongs to another device.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "add", "switch", "rename", "remove"]},
+                        "name": {"type": "string", "description": "Device name (1-20 characters)."},
+                        "new_name": {"type": "string", "description": "New name for rename."},
+                        "current_name": {"type": "string", "description": "When adding the first extra device: the name to give the existing settings."}
+                    },
+                    "required": ["action"],
                     "additionalProperties": false
                 }
             },
@@ -134,24 +185,24 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "build_firmware",
-                "description": "Build Keil (.uvprojx/.uvmpw), CMake/Ninja, CMSIS-Toolbox cbuild, IAR iarbuild, Rust Cargo, or custom command firmware, returning structured errors/warnings and ELF/HEX/MAP paths. If the build succeeds but the output cannot be determined uniquely, firmware_path is null and artifact_note explains what to specify.",
+                "description": "Build Keil (.uvprojx/.uvmpw), CMake/Ninja, ESP-IDF (idf.py, environment located automatically), CMSIS-Toolbox cbuild, IAR iarbuild, Rust Cargo, or custom command firmware, returning structured errors/warnings and ELF/HEX/MAP paths. If the build succeeds but the output cannot be determined uniquely, firmware_path is null and artifact_note explains what to specify.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "project_path": {"type": "string", "description": "Path to project file or directory (uses saved project_path if omitted)."},
-                        "toolchain": {"type": "string", "enum": ["auto", "keil", "keil_uvmpw", "cmake", "cbuild", "iar", "cargo", "custom"]},
+                        "toolchain": {"type": "string", "enum": ["auto", "keil", "keil_uvmpw", "cmake", "esp_idf", "cbuild", "iar", "cargo", "custom"]},
                         "target_name": {"type": "string", "description": "Optional target / CMake preset / Cargo profile / IAR config name. For CMake with several executables use 'preset::target' (or just the executable target name)."},
                         "uv4_path": {"type": "string", "description": "Optional custom UV4.exe path."},
                         "custom_build_cmd": {"type": "string", "description": "Optional shell build command for toolchain='custom'."},
                         "rebuild": {"type": "boolean", "description": "Full clean rebuild instead of incremental build."},
-                        "timeout_secs": {"type": "integer", "minimum": 10, "maximum": 600}
+                        "timeout_secs": {"type": "integer", "minimum": 10, "maximum": 1800, "description": "Default 120; 1800 for ESP-IDF, whose first build compiles the whole SDK."}
                     },
                     "additionalProperties": false
                 }
             },
             {
                 "name": "flash_and_run",
-                "description": "Flash firmware (.hex/.axf/.elf/.bin) via J-Link DLL or probe-rs, resolve _SEGGER_RTT address automatically, mark a new log epoch, reset & run, and attach RTT. Reconnects if the requested probe/device/interface differs from the active connection; refuses to flash stale output after a failed build; skips erase/program only when flash readback matches the same file. Large firmware may take minutes; progress is in get_status.job.",
+                "description": "Flash firmware (.hex/.axf/.elf/.bin) via J-Link DLL or probe-rs (ESP-IDF projects: over the serial port with esptool, writing bootloader, partition table, app and data partitions from the last build; the UART log is released and reopened automatically), resolve _SEGGER_RTT address automatically, mark a new log epoch, reset & run, and attach RTT. Reconnects if the requested probe/device/interface differs from the active connection; refuses to flash stale output after a failed build; skips erase/program only when flash readback matches the same file. Large firmware may take minutes; progress is in get_status.job.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -169,6 +220,9 @@ fn tools_schema() -> Value {
                         "interface": {"type": "string", "enum": ["SWD", "JTAG"]},
                         "speed_khz": {"type": "integer", "minimum": 5, "maximum": 50000},
                         "jlink_dir": {"type": "string"},
+                        "app_only": {"type": "boolean", "description": "ESP-IDF only: write just the application (faster). Use a full flash after changing the partition table, bootloader or data partitions."},
+                        "uart_port": {"type": "string", "description": "ESP-IDF only: COM port to flash through (default: the device's configured port)."},
+                        "flash_baud": {"type": "integer", "minimum": 9600, "maximum": 4000000, "description": "ESP-IDF only: flashing baud rate."},
                         "force": {"type": "boolean", "description": "Force erase/program even if the target already contains this firmware."},
                         "unlock_protection": {"type": "boolean", "description": "STM32/GD32: if the chip is read-protected (RDP Level 1 / GD32 low protection), remove protection first. THIS MASS-ERASES THE WHOLE CHIP, including stored user data. Defaults to the saved setting; ask the user before enabling."},
                         "lock_after": {"type": "boolean", "description": "STM32/GD32: set read protection Level 1 after programming and readback verification (never Level 2). The probe is then disconnected, the target needs a power cycle to run, and RTT/diagnosis stop working until unlocked. Defaults to the saved setting."}
@@ -546,6 +600,7 @@ fn tools_schema() -> Value {
     if let Some(arr) = part3.as_array() {
         tools.extend(arr.iter().cloned());
     }
+    add_device_name(&mut tools);
     json!({ "tools": tools })
 }
 
@@ -561,7 +616,8 @@ fn dispatch(msg: &Value) -> Option<Value> {
         "initialize" => json!({
             "protocolVersion": "2025-06-18",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "probedock", "version": env!("CARGO_PKG_VERSION")}
+            "serverInfo": {"name": "probedock", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": INSTRUCTIONS
         }),
         "ping" => json!({}),
         "tools/list" => tools_schema(),
@@ -600,41 +656,50 @@ fn call_tool(name: &str, args: &Value) -> Value {
     let outcome = match name {
         "get_status" => http_request("GET", status_qs, None, Duration::from_secs(5)),
         "inspect_project" => http_request("POST", "/api/project/inspect", Some(args), Duration::from_secs(5)),
+        "get_capabilities" => {
+            let qs = match args.get("device_name").and_then(Value::as_str) {
+                Some(d) => format!("/api/capabilities?device={}", percent_encode(d)),
+                None => "/api/capabilities".to_owned(),
+            };
+            http_request("GET", &qs, None, Duration::from_secs(20))
+        }
+        "manage_devices" => http_request("POST", "/api/devices", Some(args), Duration::from_secs(10)),
         "connect" => http_request("POST", "/api/connect", Some(args), Duration::from_secs(15)),
         "disconnect" => http_request("POST", "/api/disconnect", Some(&json!({})), Duration::from_secs(5)),
         "build_firmware" => {
             let secs = args
                 .get("timeout_secs")
                 .and_then(Value::as_u64)
-                .unwrap_or(120)
-                .clamp(10, 600);
+                .unwrap_or(1800)
+                .clamp(10, 1800);
             http_request("POST", "/api/build", Some(args), Duration::from_secs(secs + 10))
         }
-        "flash_and_run" => http_request("POST", "/api/flash", Some(args), Duration::from_secs(300)),
+        "flash_and_run" => http_request("POST", "/api/flash", Some(args), Duration::from_secs(660)),
         "target_control" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            let device = args.get("device_name");
             let reset_mode = args.get("reset_mode").and_then(Value::as_str);
             match action {
                 "reset" => http_request(
                     "POST",
                     "/api/target/reset",
-                    Some(&json!({"mode":"normal","reset_mode":reset_mode})),
+                    Some(&json!({"mode":"normal","reset_mode":reset_mode,"device_name":device})),
                     Duration::from_secs(10),
                 ),
                 "reset_halt" => http_request(
                     "POST",
                     "/api/target/reset",
-                    Some(&json!({"mode":"halt","reset_mode":reset_mode})),
+                    Some(&json!({"mode":"halt","reset_mode":reset_mode,"device_name":device})),
                     Duration::from_secs(10),
                 ),
                 "uart_rts_reset" => http_request(
                     "POST",
                     "/api/target/reset",
-                    Some(&json!({"mode":"uart_rts","ms": args.get("ms").and_then(Value::as_u64).unwrap_or(100)})),
+                    Some(&json!({"mode":"uart_rts","ms": args.get("ms").and_then(Value::as_u64).unwrap_or(100),"device_name":device})),
                     Duration::from_secs(5),
                 ),
-                "halt" => http_request("POST", "/api/target/halt", Some(&json!({})), Duration::from_secs(5)),
-                "go" => http_request("POST", "/api/target/go", Some(&json!({})), Duration::from_secs(5)),
+                "halt" => http_request("POST", "/api/target/halt", Some(&json!({"device_name":device})), Duration::from_secs(5)),
+                "go" => http_request("POST", "/api/target/go", Some(&json!({"device_name":device})), Duration::from_secs(5)),
                 _ => return tool_err(format!("Unknown action: {action}")),
             }
         }
@@ -671,9 +736,14 @@ fn call_tool(name: &str, args: &Value) -> Value {
             if args.get("compact").and_then(Value::as_bool) == Some(true) {
                 qs.push_str("&compact=1");
             }
+            if let Some(d) = args.get("device_name").and_then(Value::as_str) {
+                qs.push_str(&format!("&device={}", percent_encode(d)));
+            }
             http_request("GET", &qs, None, Duration::from_secs(5))
         }
         "expect_logs" => {
+            let mut body = args.clone();
+            body["log_device"] = args.get("device_name").cloned().unwrap_or(Value::Null);
             let timeout_ms = args
                 .get("timeout_ms")
                 .and_then(Value::as_u64)
@@ -682,12 +752,15 @@ fn call_tool(name: &str, args: &Value) -> Value {
             http_request(
                 "POST",
                 "/api/expect",
-                Some(args),
+                Some(&body),
                 Duration::from_millis(timeout_ms + 8000),
             )
         }
         "summarize_logs" => {
             let mut qs = "/api/logs/summarize?".to_owned();
+            if let Some(d) = args.get("device_name").and_then(Value::as_str) {
+                qs.push_str(&format!("device={}&", percent_encode(d)));
+            }
             if let Some(ep) = args.get("epoch").and_then(Value::as_u64) {
                 qs.push_str(&format!("epoch={ep}&"));
             }
@@ -705,6 +778,9 @@ fn call_tool(name: &str, args: &Value) -> Value {
             let mut qs = format!("/api/logs/compare?epoch_a={ea}&epoch_b={eb}");
             if let Some(src) = args.get("source").and_then(Value::as_str) {
                 qs.push_str(&format!("&source={}", percent_encode(src)));
+            }
+            if let Some(d) = args.get("device_name").and_then(Value::as_str) {
+                qs.push_str(&format!("&device={}", percent_encode(d)));
             }
             http_request("GET", &qs, None, Duration::from_secs(10))
         }
@@ -737,6 +813,9 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
             if let Some(ep) = args.get("epoch").and_then(Value::as_u64) {
                 qs.push_str(&format!("&epoch={ep}"));
+            }
+            if let Some(d) = args.get("device_name").and_then(Value::as_str) {
+                qs.push_str(&format!("&device={}", percent_encode(d)));
             }
             http_request(
                 "GET",
@@ -815,6 +894,8 @@ mod tests {
         for expected in [
             "get_status",
             "inspect_project",
+            "get_capabilities",
+            "manage_devices",
             "connect",
             "disconnect",
             "build_firmware",
@@ -859,5 +940,16 @@ mod tests {
         assert!(read_props.get("raw").is_some());
         let ctrl_props = &tools.iter().find(|t| t["name"] == "target_control").unwrap()["inputSchema"]["properties"];
         assert!(ctrl_props.get("reset_mode").is_some());
+        assert_eq!(tools.len(), 34);
+        // 针对具体芯片的工具都能指定设备；与设备无关的不出现该参数。
+        let without: Vec<_> = tools
+            .iter()
+            .filter(|t| t["inputSchema"]["properties"].get("device_name").is_none())
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            without,
+            ["get_status", "manage_devices", "disconnect", "snapshot", "mark_session", "list_sessions", "read_session_file"]
+        );
     }
 }

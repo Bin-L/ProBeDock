@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, isDesktop } from "./api";
+import { api, isDesktop, setRequestDevice } from "./api";
+import { DeviceManager, DeviceTabs } from "./DevicePanel";
+import { devicesInRows, sameDevice, type DeviceAction } from "./devices";
 import { BoardPresets, SerialPortPicker } from "./ConnectionSettings";
 import {
   DEFAULT_MACROS,
@@ -85,6 +87,10 @@ const EMPTY_CONFIG: AppConfig = {
   auto_unlock_protection: false,
   auto_lock_protection: false,
   recordings_max_mb: 0,
+  toolchain: null,
+  flash_baud: 460800,
+  idf_path: null,
+  active_device: null,
 };
 
 const DEMO_SAMPLE: [Row["source"], string][] = [
@@ -245,6 +251,7 @@ function RowTagBadges({ row }: { row: Row }) {
   const srcLabel = formatRowBadgeLabel(row);
   return (
     <span className="row-tags">
+      {row.device && <span className="device-badge">{row.device}</span>}
       <span className={`src-badge ${srcLower}`}>{srcLabel}</span>
       {dir && (
         <span
@@ -307,7 +314,7 @@ const MemoLogRow = React.memo(function MemoLogRow({
     return (
       <div ref={refCb} data-row-id={row.id} className="epoch-divider">
         <span>{formatClock(row.ts)}</span>
-        <span>{row.text}</span>
+        <span>{row.device ? `${row.device} · ` : ""}{row.text}</span>
       </div>
     );
   }
@@ -749,7 +756,14 @@ function App() {
 
   const [projectInfo, setProjectInfo] = useState<KeilProjectInfo | null>(null);
   const [unifiedProject, setUnifiedProject] = useState<UnifiedProjectInfo | null>(null);
-  const [toolchainOverride, setToolchainOverride] = useState<string>("auto");
+  const toolchainOverride = cfg.toolchain || "auto";
+  const devices = daemonStatus?.devices ?? [];
+  const multiDevice = devices.length > 0;
+  const activeDevice = cfg.active_device ?? null;
+  setRequestDevice(activeDevice);
+  const isEspIdf = Boolean(daemonStatus?.esp_idf);
+  const [appOnly, setAppOnly] = useState(false);
+  const [deviceFilter, setDeviceFilter] = useState("ALL");
   const [buildResult, setBuildResult] = useState<BuildResult | null>(null);
   const [flashResult, setFlashResult] = useState<FlashResult | null>(null);
   const [diagnosis, setDiagnosis] = useState<TargetDiagnosis | null>(null);
@@ -1044,7 +1058,11 @@ function App() {
         projectOwnerRef.current = st.config.project_path;
         const ports = st.environment.serial_ports ?? [];
         const autoPort =
-          !configLoadedRef.current && !st.config.uart_port && ports.length > 0
+          !configLoadedRef.current &&
+          !st.config.uart_port &&
+          // 多设备时猜错串口会抢走另一个设备的日志。
+          (st.devices?.length ?? 0) === 0 &&
+          ports.length > 0
             ? (ports.find((p) => p.port !== "COM1")?.port ?? ports[0].port)
             : st.config.uart_port;
         setCfg(autoPort !== st.config.uart_port ? { ...st.config, uart_port: autoPort } : st.config);
@@ -1213,6 +1231,7 @@ function App() {
     () => ({
       channelFilter,
       epochFilter,
+      deviceFilter,
       severity,
       query,
       exclude,
@@ -1220,11 +1239,12 @@ function App() {
       keepEpochBanners: true,
       hideEmpty,
     }),
-    [channelFilter, epochFilter, severity, query, exclude, useRegex, hideEmpty]
+    [channelFilter, epochFilter, deviceFilter, severity, query, exclude, useRegex, hideEmpty]
   );
 
   const displayCustomCount =
     (epochFilter !== "ALL" ? 1 : 0) +
+    (deviceFilter !== "ALL" ? 1 : 0) +
     (channelFilter !== "ALL" ? 1 : 0) +
     (severity !== "ALL" ? 1 : 0) +
     (timeMode !== "abs" ? 1 : 0) +
@@ -1310,8 +1330,9 @@ function App() {
     const ports = daemonStatus?.environment.serial_ports ?? [];
     const fallbackPort =
       cfg.uart_port ||
-      (ports.find((p) => p.port !== "COM1")?.port ?? ports[0]?.port ?? null);
+      (multiDevice ? null : ports.find((p) => p.port !== "COM1")?.port ?? ports[0]?.port ?? null);
     return {
+      device_name: activeDevice ?? undefined,
       rtt_mode: cfg.rtt_mode,
       probe_backend: cfg.probe_backend || "auto",
       probe_id: cfg.probe_serial || null,
@@ -1333,6 +1354,37 @@ function App() {
       uart_rts: cfg.uart_rts,
       uart_flow_control: cfg.uart_flow_control,
     };
+  };
+
+  const handleDeviceAction = async (action: DeviceAction): Promise<boolean> => {
+    let done = false;
+    await runAction("device", async () => {
+      setMode("live");
+      await commitConfig();
+      await api.manageDevices(action);
+      // 表单、解析结果和寄存器都属于原来的设备。
+      configRevRef.current += 1;
+      dirtyConfigRef.current = false;
+      const st = await api.getStatus(false, false);
+      setDaemonStatus(st);
+      acceptConfig(st);
+      if (action.action !== "rename") {
+        setProjectInfo(null);
+        setUnifiedProject(null);
+        setBuildResult(null);
+        setFlashResult(null);
+        setDiagnosis(null);
+        setSvdPeriphs([]);
+        setSvdRegisters([]);
+        setSvdSkipped([]);
+        setSvdLoadedFrom("");
+      }
+      if (deviceFilter !== "ALL" && !(st.devices ?? []).some((d) => d.name === deviceFilter)) {
+        setDeviceFilter("ALL");
+      }
+      done = true;
+    });
+    return done;
   };
 
   const handleConnect = () =>
@@ -1525,6 +1577,8 @@ function App() {
   };
 
   const flashBaseParams = () => ({
+    device_name: activeDevice ?? undefined,
+    app_only: isEspIdf && appOnly ? true : undefined,
     target_name: cfg.target_name || undefined,
     device: cfg.device || undefined,
     probe_backend: cfg.probe_backend || "auto",
@@ -1537,7 +1591,7 @@ function App() {
   });
 
   const protectionSuffix = (res: FlashResult) =>
-    `${res.protection?.unlocked ? " · 已解除读保护" : ""}${
+    `${res.app_only ? " · 仅程序" : ""}${res.note ? ` · ${res.note}` : ""}${res.protection?.unlocked ? " · 已解除读保护" : ""}${
       res.protection?.locked ? " · 已加读保护，请给目标重新上电" : ""
     }`;
 
@@ -1547,7 +1601,7 @@ function App() {
     runAction("inspect", async () => {
       const targetPath = (overridePath ?? cfg.project_path ?? "").trim();
       if (!targetPath && toolchainOverride !== "custom") {
-        throw new Error("请先选择工程文件/目录（支持 Keil / CMake / cbuild / IAR / Cargo）");
+        throw new Error("请先选择工程文件/目录（支持 Keil / CMake / ESP-IDF / cbuild / IAR / Cargo）");
       }
       const res = await api.inspectProject(
         targetPath,
@@ -1567,9 +1621,12 @@ function App() {
         setUnifiedProject(res.unified);
         applyProject(res.unified.project_path, res.unified.targets, res.unified.presets);
         setInspectorTab("build");
+        const needsChip = res.unified.kind === "esp_idf" && !res.unified.targets[0]?.device;
         setBannerMsg({
-          kind: "ok",
-          text: `已解析 [${res.unified.kind}] 工程 (${res.unified.targets.length} 个目标)`,
+          kind: needsChip ? "warn" : "ok",
+          text: needsChip
+            ? "已识别 ESP-IDF 工程，但它还没有选定芯片。请先填写「目标 MCU 型号」（如 ESP32-S3）再编译"
+            : `已解析 [${res.unified.kind}] 工程 (${res.unified.targets.length} 个目标)`,
         });
       }
     });
@@ -1580,6 +1637,7 @@ function App() {
       setRightOpen(true);
       await commitConfig();
       const res = await api.buildFirmware({
+        device_name: activeDevice ?? undefined,
         project_path: cfg.project_path ?? undefined,
         toolchain: toolchainOverride === "auto" ? undefined : toolchainOverride,
         target_name: cfg.target_name ?? undefined,
@@ -1611,7 +1669,7 @@ function App() {
       setFlashResult(res);
       await refreshStatus(false, false);
       setBannerMsg({
-        kind: res.protection?.locked ? "warn" : "ok",
+        kind: res.protection?.locked || res.note ? "warn" : "ok",
         text: `${
           res.skipped_identical
             ? res.protection?.locked
@@ -1630,6 +1688,7 @@ function App() {
       setRightOpen(true);
       await commitConfig();
       const b = await api.buildFirmware({
+        device_name: activeDevice ?? undefined,
         project_path: cfg.project_path ?? undefined,
         toolchain: toolchainOverride === "auto" ? undefined : toolchainOverride,
         target_name: cfg.target_name ?? undefined,
@@ -1655,7 +1714,7 @@ function App() {
       setFlashResult(f);
       await refreshStatus(false, false);
       setBannerMsg({
-        kind: f.protection?.locked ? "warn" : "ok",
+        kind: f.protection?.locked || f.note ? "warn" : "ok",
         text:
           (f.skipped_identical
             ? `编译 (${b.duration_ms}ms) 完成，芯片内容一致`
@@ -1894,13 +1953,16 @@ function App() {
 
   useEffect(() => {
     const active = Boolean(daemonStatus?.session.reset_loop_detected);
+    const loopDevice = daemonStatus?.session.reset_loop_devices?.find(Boolean);
     if (active && !resetLoopNotifiedRef.current) {
       resetLoopNotifiedRef.current = true;
       pushToast({
         kind: "err",
-        text: "⚠ 设备在 60 秒内反复自行重启（疑似看门狗 / HardFault）",
-        actionLabel: "抓现场",
-        onAction: () => void handleDiagnose(),
+        text: `⚠ ${loopDevice ? `「${loopDevice}」` : "设备"}在 60 秒内反复自行重启（疑似看门狗 / HardFault）`,
+        // 诊断只能看探针连着的那颗芯片。
+        ...(!loopDevice || (loopDevice === activeDevice && daemonStatus?.probe_device === loopDevice)
+          ? { actionLabel: "抓现场", onAction: () => void handleDiagnose() }
+          : {}),
       });
     } else if (!active) {
       resetLoopNotifiedRef.current = false;
@@ -1914,6 +1976,19 @@ function App() {
     }
   }, [writeError, pushToast]);
 
+  // 调试按钮只对探针连着的设备有效；ESP32 走串口，没有这些功能。
+  const probeOnOther =
+    multiDevice && Boolean(daemonStatus?.probe_device) && !sameDevice(daemonStatus?.probe_device, activeDevice);
+  const coreDebugOff = (isEspIdf && !sameDevice(daemonStatus?.probe_device ?? "-", activeDevice)) || probeOnOther;
+  const coreDebugHint = !coreDebugOff
+    ? undefined
+    : isEspIdf
+      ? "ESP32 通过串口烧录和查看日志，暂不支持暂停和现场诊断"
+      : `调试探针正连接「${daemonStatus?.probe_device}」`;
+  const logDevices = useMemo(
+    () => (multiDevice ? devicesInRows(rows, devices.map((d) => d.name)) : []),
+    [rows, multiDevice, daemonStatus?.devices]
+  );
   const isProbeRs = daemonStatus?.active_backend === "probe_rs";
   const effectiveResetMode: ResetMode = isProbeRs ? "normal" : resetMode;
   const job = daemonStatus?.job;
@@ -1983,6 +2058,12 @@ function App() {
             >
               ☰ 硬件
             </button>
+
+            <DeviceTabs
+              devices={devices}
+              disabled={Boolean(busy)}
+              onSwitch={(name) => void handleDeviceAction({ action: "switch", name })}
+            />
 
             <div
               className="hw-pill-group"
@@ -2172,7 +2253,7 @@ function App() {
                   disabled={Boolean(busy)}
                   onClick={() => void handleBuild()}
                 >
-                  {busy === "build" ? "编译中…" : "编译 Build"}
+                  {busy === "build" ? (jobText ?? "编译中…") : "编译 Build"}
                 </button>
                 <button
                   type="button"
@@ -2182,7 +2263,7 @@ function App() {
                 >
                   {busy === "flash"
                     ? (jobText ?? "烧录中…")
-                    : cfg.auto_lock_protection
+                    : cfg.auto_lock_protection && !isEspIdf
                       ? "烧录并加锁"
                       : "烧录并运行"}
                 </button>
@@ -2195,16 +2276,29 @@ function App() {
                 >
                   {busy === "bf"
                     ? (jobText ?? "执行闭环…")
-                    : cfg.auto_lock_protection
+                    : cfg.auto_lock_protection && !isEspIdf
                       ? "编译+烧录+加锁"
                       : "编译+烧录"}
                 </button>
+                {isEspIdf && (
+                  <label
+                    className="inline-check"
+                    title="只更新程序，速度更快。改过分区表、引导程序，或随固件烧录的图片、字库后，请取消勾选全部烧录一次。"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={appOnly}
+                      onChange={(e) => setAppOnly(e.target.checked)}
+                    />
+                    仅程序
+                  </label>
+                )}
               </div>
 
               <span className="divider-v" role="separator" aria-orientation="vertical" />
 
               <div className="topbar-group" role="group" aria-label="内核控制与现场诊断">
-                <select
+                {!isEspIdf && <select
                   className="compact-select xs"
                   aria-label="复位方式"
                   title={isProbeRs ? "probe-rs 后端仅支持 Normal 复位" : undefined}
@@ -2214,7 +2308,7 @@ function App() {
                   <option value="normal">Normal 复位</option>
                   <option value="core" disabled={isProbeRs}>Core 软复位</option>
                   <option value="pin" disabled={isProbeRs}>NRST 引脚</option>
-                </select>
+                </select>}
                 <button
                   type="button"
                   className="btn xs"
@@ -2230,6 +2324,8 @@ function App() {
                 <button
                   type="button"
                   className="btn xs"
+                  disabled={coreDebugOff}
+                  title={coreDebugHint}
                   onClick={() =>
                     void runAction("halt", async () => {
                       await api.targetControl("halt");
@@ -2241,6 +2337,8 @@ function App() {
                 <button
                   type="button"
                   className="btn xs"
+                  disabled={coreDebugOff}
+                  title={coreDebugHint}
                   onClick={() =>
                     void runAction("go", async () => {
                       await api.targetControl("go");
@@ -2253,7 +2351,8 @@ function App() {
                   type="button"
                   data-opens-right="1"
                   className="btn xs"
-                  disabled={Boolean(busy)}
+                  disabled={Boolean(busy) || coreDebugOff}
+                  title={coreDebugHint}
                   onClick={() => void handleDiagnose()}
                 >
                   {busy === "diagnose" ? "抓取现场…" : "Fault 诊断"}
@@ -2288,6 +2387,14 @@ function App() {
               </button>
             </div>
             <div className="drawer-scroll">
+            {mode === "live" && (
+              <DeviceManager
+                config={cfg}
+                devices={devices}
+                disabled={Boolean(busy)}
+                onAction={handleDeviceAction}
+              />
+            )}
             <BoardPresets config={cfg} apply={patchCfg} disabled={Boolean(busy)} />
             <section className="drawer-card">
               <div className="card-head">
@@ -2400,7 +2507,7 @@ function App() {
                 <input
                   id="cfg-device"
                   className="text-input mono"
-                  placeholder="如 STM32F407ZGT6"
+                  placeholder="如 STM32F407ZGT6 / ESP32-S3"
                   value={cfg.device ?? ""}
                   onChange={(e) => patchCfg({ device: e.target.value || null })}
                 />
@@ -2645,12 +2752,13 @@ function App() {
                   id="cfg-toolchain"
                   className="select-input"
                   value={toolchainOverride}
-                  onChange={(e) => setToolchainOverride(e.target.value)}
+                  onChange={(e) => patchCfg({ toolchain: e.target.value === "auto" ? null : e.target.value })}
                 >
-                  <option value="auto">自动识别（Keil / CMake / cbuild / IAR / Cargo）</option>
+                  <option value="auto">自动识别（Keil / CMake / ESP-IDF / cbuild / IAR / Cargo）</option>
                   <option value="keil">Keil MDK (.uvprojx)</option>
                   <option value="keil_uvmpw">Keil 多工程 (.uvmpw)</option>
                   <option value="cmake">CMake + Ninja / ARM-GCC</option>
+                  <option value="esp_idf">ESP-IDF (ESP32 / S3 / C3…)</option>
                   <option value="cbuild">CMSIS-Toolbox (.csolution.yml)</option>
                   <option value="iar">IAR EWARM (.ewp / .eww)</option>
                   <option value="cargo">Rust Embedded (Cargo.toml)</option>
@@ -2695,6 +2803,34 @@ function App() {
                   </button>
                 </div>
               </div>
+
+              {isEspIdf && (
+                <div className="grid-2">
+                  <div className="field">
+                    <label htmlFor="cfg-idf">ESP-IDF 目录</label>
+                    <input
+                      id="cfg-idf"
+                      className="text-input mono"
+                      placeholder="留空自动查找"
+                      value={cfg.idf_path ?? ""}
+                      onChange={(e) => patchCfg({ idf_path: e.target.value || null })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cfg-flash-baud">烧录波特率</label>
+                    <select
+                      id="cfg-flash-baud"
+                      className="select-input"
+                      value={cfg.flash_baud ?? 460800}
+                      onChange={(e) => patchCfg({ flash_baud: Number(e.target.value) })}
+                    >
+                      {Array.from(new Set([115200, 460800, 921600, cfg.flash_baud ?? 460800])).map((b) => (
+                        <option key={b} value={b}>{b}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
 
               {toolchainOverride === "custom" && (
                 <div className="field">
@@ -2835,6 +2971,7 @@ function App() {
               </div>
             </section>
 
+            {!isEspIdf && (
             <section className="drawer-card">
               <div className="card-head">
                 <span className="card-title">烧录读保护 (STM32 / GD32)</span>
@@ -2842,11 +2979,15 @@ function App() {
                   保存
                 </button>
               </div>
+              {daemonStatus?.protection_unsupported && (
+                <div className="hint-line warn">{daemonStatus.protection_unsupported}</div>
+              )}
               <label className="input-row" htmlFor="cfg-auto-unlock">
                 <input
                   id="cfg-auto-unlock"
                   type="checkbox"
                   checked={Boolean(cfg.auto_unlock_protection)}
+                  disabled={Boolean(daemonStatus?.protection_unsupported) && !cfg.auto_unlock_protection}
                   onChange={(e) => patchCfg({ auto_unlock_protection: e.target.checked })}
                 />
                 <span>烧录前自动解除读保护</span>
@@ -2859,6 +3000,7 @@ function App() {
                   id="cfg-auto-lock"
                   type="checkbox"
                   checked={Boolean(cfg.auto_lock_protection)}
+                  disabled={Boolean(daemonStatus?.protection_unsupported) && !cfg.auto_lock_protection}
                   onChange={(e) => patchCfg({ auto_lock_protection: e.target.checked })}
                 />
                 <span>烧录后自动加读保护 (RDP Level 1)</span>
@@ -2873,6 +3015,7 @@ function App() {
               <div className="hint-line">GD32 芯片请选择 GD32 型号，用 STM32 型号代替可能会被拒绝。
               </div>
             </section>
+            )}
 
             <section className="drawer-card">
               <div className="card-head">
@@ -3118,6 +3261,23 @@ function App() {
                     </select>
                   </div>
 
+                  {logDevices.length > 1 && (
+                    <div className="field">
+                      <label htmlFor="pop-device">设备</label>
+                      <select
+                        id="pop-device"
+                        className="compact-select xs"
+                        value={deviceFilter}
+                        onChange={(e) => setDeviceFilter(e.target.value)}
+                      >
+                        <option value="ALL">全部设备</option>
+                        {logDevices.map((d) => (
+                          <option key={d} value={d}>{d}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
                   <div className="grid-2">
                     <div className="field">
                       <label htmlFor="pop-channel">RTT 通道</label>
@@ -3292,7 +3452,7 @@ function App() {
           {viewMode === "split" ? (
             <div className="stream-grid split">
               <LogStreamPane
-                title="J-Link RTT"
+                title={daemonStatus?.probe_device ? `RTT · ${daemonStatus.probe_device}` : "J-Link RTT"}
                 badgeClass="rtt"
                 rows={rttSplit.rows}
                 timeMode={timeMode}
@@ -3312,7 +3472,7 @@ function App() {
                 }
               />
               <LogStreamPane
-                title="串口 UART"
+                title={daemonStatus?.uart_device ? `串口 · ${daemonStatus.uart_device}` : "串口 UART"}
                 badgeClass="uart"
                 rows={uartSplit.rows}
                 timeMode={timeMode}

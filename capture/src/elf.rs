@@ -324,7 +324,8 @@ impl ElfSymbolizer {
             if loc.function.is_some() || loc.file.is_some() {
                 out.push(loc);
             }
-            if out.len() >= 4 {
+            // ESP32 的 Backtrace 一行就是整条调用链，只取前几个会丢掉真正的调用者。
+            if out.len() >= 12 {
                 break;
             }
         }

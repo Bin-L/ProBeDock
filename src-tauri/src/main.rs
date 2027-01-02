@@ -138,6 +138,17 @@ async fn read_logs(
 }
 
 #[tauri::command]
+async fn manage_devices(app: tauri::AppHandle, params: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_daemon(&app)?;
+        trace_capture::http_request("POST", "/api/devices", Some(&params), Duration::from_secs(10))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn connect_capture(app: tauri::AppHandle, params: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
@@ -287,7 +298,7 @@ async fn set_uart_lines(dtr: Option<bool>, rts: Option<bool>) -> Result<Value, S
 async fn build_firmware(app: tauri::AppHandle, params: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
-        trace_capture::http_request("POST", "/api/build", Some(&params), Duration::from_secs(620))
+        trace_capture::http_request("POST", "/api/build", Some(&params), Duration::from_secs(1830))
             .map_err(|e| e.to_string())
     })
     .await
@@ -298,7 +309,7 @@ async fn build_firmware(app: tauri::AppHandle, params: Value) -> Result<Value, S
 async fn flash_and_run(app: tauri::AppHandle, params: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
-        trace_capture::http_request("POST", "/api/flash", Some(&params), Duration::from_secs(300))
+        trace_capture::http_request("POST", "/api/flash", Some(&params), Duration::from_secs(660))
             .map_err(|e| e.to_string())
     })
     .await
@@ -311,6 +322,7 @@ async fn target_control(
     action: String,
     ms: Option<u64>,
     reset_mode: Option<String>,
+    device_name: Option<String>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
@@ -318,31 +330,31 @@ async fn target_control(
             "reset" => trace_capture::http_request(
                 "POST",
                 "/api/target/reset",
-                Some(&json!({"mode": "normal", "reset_mode": reset_mode})),
+                Some(&json!({"mode": "normal", "reset_mode": reset_mode, "device_name": device_name})),
                 Duration::from_secs(10),
             ),
             "reset_halt" => trace_capture::http_request(
                 "POST",
                 "/api/target/reset",
-                Some(&json!({"mode": "halt", "reset_mode": reset_mode})),
+                Some(&json!({"mode": "halt", "reset_mode": reset_mode, "device_name": device_name})),
                 Duration::from_secs(10),
             ),
             "uart_rts_reset" => trace_capture::http_request(
                 "POST",
                 "/api/target/reset",
-                Some(&json!({"mode": "uart_rts", "ms": ms.unwrap_or(100)})),
+                Some(&json!({"mode": "uart_rts", "ms": ms.unwrap_or(100), "device_name": device_name})),
                 Duration::from_secs(5),
             ),
             "halt" => trace_capture::http_request(
                 "POST",
                 "/api/target/halt",
-                Some(&json!({})),
+                Some(&json!({ "device_name": device_name })),
                 Duration::from_secs(5),
             ),
             "go" => trace_capture::http_request(
                 "POST",
                 "/api/target/go",
-                Some(&json!({})),
+                Some(&json!({ "device_name": device_name })),
                 Duration::from_secs(5),
             ),
             _ => return Err(format!("未知操作：{action}")),
@@ -357,13 +369,14 @@ async fn target_control(
 async fn diagnose_target(
     app: tauri::AppHandle,
     elf_path: Option<String>,
+    device_name: Option<String>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
         trace_capture::http_request(
             "POST",
             "/api/target/diagnose",
-            Some(&json!({ "elf_path": elf_path })),
+            Some(&json!({ "elf_path": elf_path, "device_name": device_name })),
             Duration::from_secs(10),
         )
         .map_err(|e| e.to_string())
@@ -377,13 +390,14 @@ async fn list_peripherals(
     app: tauri::AppHandle,
     svd_path: Option<String>,
     filter: Option<String>,
+    device_name: Option<String>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
         trace_capture::http_request(
             "POST",
             "/api/svd/peripherals",
-            Some(&json!({ "svd_path": svd_path, "filter": filter })),
+            Some(&json!({ "svd_path": svd_path, "filter": filter, "device_name": device_name })),
             Duration::from_secs(15),
         )
         .map_err(|e| e.to_string())
@@ -398,13 +412,19 @@ async fn read_peripheral(
     peripheral: String,
     register: Option<String>,
     svd_path: Option<String>,
+    device_name: Option<String>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
         trace_capture::http_request(
             "POST",
             "/api/svd/read",
-            Some(&json!({ "peripheral": peripheral, "register": register, "svd_path": svd_path })),
+            Some(&json!({
+                "peripheral": peripheral,
+                "register": register,
+                "svd_path": svd_path,
+                "device_name": device_name,
+            })),
             Duration::from_secs(15),
         )
         .map_err(|e| e.to_string())
@@ -420,6 +440,7 @@ async fn swo_control(
     cpu_freq_hz: Option<u32>,
     swo_freq_hz: Option<u32>,
     port_mask: Option<u32>,
+    device_name: Option<String>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
@@ -431,6 +452,7 @@ async fn swo_control(
                 "cpu_freq_hz": cpu_freq_hz.unwrap_or(0),
                 "swo_freq_hz": swo_freq_hz.unwrap_or(0),
                 "port_mask": port_mask.unwrap_or(1),
+                "device_name": device_name,
             })),
             Duration::from_secs(10),
         )
@@ -441,13 +463,17 @@ async fn swo_control(
 }
 
 #[tauri::command]
-async fn target_power(app: tauri::AppHandle, action: String) -> Result<Value, String> {
+async fn target_power(
+    app: tauri::AppHandle,
+    action: String,
+    device_name: Option<String>,
+) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_daemon(&app)?;
         trace_capture::http_request(
             "POST",
             "/api/target/power",
-            Some(&json!({ "action": action })),
+            Some(&json!({ "action": action, "device_name": device_name })),
             Duration::from_secs(60),
         )
         .map_err(|e| e.to_string())
@@ -777,6 +803,7 @@ fn main() {
             get_status,
             list_serial_ports,
             read_logs,
+            manage_devices,
             connect_capture,
             connect_jlink,
             disconnect_jlink,

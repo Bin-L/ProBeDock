@@ -8,7 +8,7 @@
 
 Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。桌面端采用 **Tauri 2 + React 19 + TypeScript**，底层独立 Rust 守护进程 `trace-capture.exe` 负责跨电脑环境自动探测、双引擎调试探针连接（SEGGER **J-Link DLL 直连** / **`probe-rs`**）、多工具链编译与固件烧录、Cortex-M 现场诊断、CMSIS-SVD 寄存器解码、实时示波器波形与 **MCP 闭环调试调度**。
 
-> 详细架构与协议请见：[架构说明](docs/ARCHITECTURE.md) ｜ [32 个 MCP 工具参考手册](docs/MCP_TOOLS.md)
+> 详细架构与协议请见：[架构说明](docs/ARCHITECTURE.md) ｜ [34 个 MCP 工具参考手册](docs/MCP_TOOLS.md)
 
 ---
 
@@ -20,10 +20,20 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 
 ### 2. J-Link RTT 与串口独立控制 + 双探针引擎
 - **J-Link / RTT 与串口 UART 独立解耦**：顶部栏与硬件抽屉均支持单独 `连接 J-Link` / `断开`、单独 `选择串口 + 打开串口` / `关闭`，也支持 `一键全连`（一侧失败不阻断另一侧）。
-- **双引擎后端**：默认直连 `JLink_x64.dll` 与 Keil 共存；内置 `probe-rs` 后端支持 ST-Link、CMSIS-DAP、WCH-Link、ESP USB-JTAG 与 RISC-V 芯片（烧录、RTT、断点、DWT 观察点、单步、内存、复位与核心现场读取，拔插后自动重连）。SWO、J-Link 5V 供电、Core / NRST 引脚复位仅 J-Link 后端支持，probe-rs 下会明确报错；断电重启可配置外部电源脚本。
+- **双引擎后端**：默认直连 `JLink_x64.dll` 与 Keil 共存；内置 `probe-rs` 后端支持 ST-Link、CMSIS-DAP、WCH-Link 与 RISC-V 芯片（烧录、RTT、断点、DWT 观察点、单步、内存、复位与核心现场读取，拔插后自动重连）。SWO、J-Link 5V 供电、Core / NRST 引脚复位仅 J-Link 后端支持，probe-rs 下会明确报错；断电重启可配置外部电源脚本。
+
+- **一个产品多颗芯片**（如 ESP32-S3 主控 + STM32）：在「硬件 → 产品里的设备」添加，顶部点名称切换。每个设备各存一套工程、芯片、探针和串口设置。
+  - 探针和串口各能连接一路，可以分属不同设备，例如探针连 STM32、串口看 ESP32；切换设备不会断开已有连接。
+  - 每行日志标明来自哪个设备，可在「⚙ 显示」中筛选；重启循环按设备分别统计。
+  - 探针连着另一颗芯片时，复位、读写内存等操作会被拦下，避免误操作。
 
 ### 3. 多工具链编译与智能烧录闭环
-- 原生解析 **Keil `.uvprojx` / `.uvmpw`**、**CMake + Ninja / File API (`codemodel-v2`)**、**CMSIS `cbuild`**、**IAR `.ewp/.eww`**、**Rust `Cargo.toml`** 与自定义 Shell 构建命令。CMake 工程含多个可执行目标时，目标名写成 `preset::target`。
+- 原生解析 **Keil `.uvprojx` / `.uvmpw`**、**CMake + Ninja / File API (`codemodel-v2`)**、**ESP-IDF**、**CMSIS `cbuild`**、**IAR `.ewp/.eww`**、**Rust `Cargo.toml`** 与自定义 Shell 构建命令。CMake 工程含多个可执行目标时，目标名写成 `preset::target`。
+- **ESP-IDF（ESP32 系列）**：自动查找已安装的 IDF（也可在「硬件」中指定目录），用 `idf.py` 编译，经串口用 `esptool` 烧录，不需要调试器。
+  - 默认全部烧录：引导程序、分区表、程序，以及工程里随固件烧录的分区（图片、字库等）。勾选「仅程序」只更新程序，速度更快；改过分区表、引导程序或资源后要全部烧录一次。
+  - 正在看日志时会自动让出串口，烧录结束后重新打开。复位通过串口 RTS 完成。
+  - 首次编译会编译整个 SDK，通常需要几分钟。启用了 Flash 加密的工程会拒绝烧录，请用官方工具处理。
+  - 暂不支持 ESP32 的断点、单步与死机现场读取。
 - 烧录、RTT 定位和符号解析只使用**当前工程最近一次编译**的产物；编译失败后拒绝烧录旧固件，产物无法唯一确定时会提示指定，不做猜测。
 - 烧录前核对探针序列号、芯片型号和接口，与当前连接不一致时先重连；指定的探针不在线时报错，不改用其他探针。
 - 与上次烧录的固件相同、且**回读芯片内容一致**时才跳过擦写直接复位；烧录过程显示进度；汇总 Flash / RAM 占用及增量变化；支持正常复位 / Core 软复位 / NRST 引脚复位与 J-Link 5V 目标供电控制。
@@ -40,6 +50,8 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 - 支持按地址或 ELF 符号读写目标内存及 C 全局/静态变量、硬件断点、Cortex-M DWT 数据观察点、单步执行与 SWO/ITM Trace。写变量要求符号名完全匹配，类型宽度须与符号大小一致。
 - 读取整个外设时跳过读操作有副作用的寄存器（DR、FIFO、读清零），需要时可单独读取。
 - **实时目标保护**：开启后断言超时与快照不再自动暂停 CPU，适合电机、电源类设备。
+- **按芯片系列适配**：复位原因（看门狗、软件、掉电等）支持 STM32 F0–F4 / F7 / G0 / G4 / C0 / L0 / L1 / L4 / L5 / U0 / U5 / H5 / H7 / WB / WBA / WL 与 GD32 F10x / F1x0 / F20x / F30x / F3x0 / F4xx / C10x / E23x / E50x；暂停芯片时自动冻结看门狗，避免停在断点时被复位。
+- **ESP32 崩溃定位**：串口出现 `Backtrace` 或异常寄存器时，自动在下一行给出函数和源码行号，不需要调试器。
 - 内置 DWARF 源码行号解析与 Cortex-M0/M0+/M3/M4/M7/M33 异常栈帧反解、Reset Reason（如 `RCC->CSR`）读取与 CMSIS-SVD 外设位域自动解码。
 
 ### 5. 紧凑工作台 UI、示波器级波形与 MCP 闭环
@@ -47,6 +59,7 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 - **TX/RX 收发双向可辨与同排搜索**：在「分屏 / 融合 / RTT / UART」及离线回放中均以 `↗ 发送` / `↙ 接收` 徽章、左侧色带与颜色直观区分发送与接收消息（同时保持 `expect_logs` 与波形不被 TX 回显误触发）；统一 `过滤 + 排除 + .* 正则 + 查找 (Ctrl+F)` 搜索集群，选项收于 `⚙ 显示` 弹出层；顶部 `调试条` 单按钮展开/收起编译与内核动作栏；通知采用右上角 3 秒自动消退堆栈浮层。
 - **万行级虚拟滚动与稳定贴底**：日志流采用行高估算+实测缓存虚拟滚动，4000 行缓冲下仅渲染视口几十行 DOM；首帧直读内存 `tail=1000` 并配合链式非重入轮询、`ResizeObserver` 护栏与「自动滚屏 / ↓ 跳到底部最新」保持 60fps 跟手。
 - **示波器级多通道遥测波形**：解析 `key=value`、FireWater CSV 与 Raw HEX JustFloat（`float32[] + 00 00 80 7F`）；支持 **叠加（平直线自动错开） / 分轨（独立水平轨道） / 共享 Y 轴** 三种视图、图例悬停高亮与「全显」一键恢复、自动屏蔽窗口外一次性单点噪声、框选放大 / 拖动平移 / 滚轮缩放、`暂停看图` 冻结不可变快照并累计后台真实新增点数、时间轴 / 序号轴切换、统计表与导出 CSV。
+- **AI 知道什么能用**：`get_capabilities` 按芯片、调试器和当前连接列出每项功能能否使用、不能用时的替代办法、常见目标的推荐步骤和注意事项；芯片做不到的操作会直接拦下并说明改用什么。
 - **Epoch 测试轮次分段 & 死机环告警**：每次烧录、复位或手动点击 `+ Epoch` 均切分新测试轮次；设备**自行重启**（内核复位标志或启动横幅识别）在 60 秒内合计启动约 4 次时触发重启循环告警，上位机主动复位和烧录不计入。
 
 ---
@@ -59,13 +72,16 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs            # HTTP 服务 (:37651)、会话与 Epoch 存储、闭环调试协调
-│       ├── mcp.rs            # MCP (JSON-RPC 2.0) stdio 服务端（32 个闭环工具）
+│       ├── mcp.rs            # MCP (JSON-RPC 2.0) stdio 服务端（34 个闭环工具）
 │       ├── jlink.rs          # SEGGER JLink_x64.dll FFI 直连、RTT、断点/DWT、Fault 诊断
 │       ├── probe.rs          # probe-rs 后端（ST-Link / CMSIS-DAP / RISC-V 等）
 │       ├── input.rs          # 同步串口管理 (COM)、Telnet RTT 与 UTF-8/Raw HEX 分帧
 │       ├── build.rs / keil.rs# Keil / CMake / cbuild / IAR / Cargo 多工具链解析与构建
+│       ├── espidf.rs         # ESP-IDF 环境定位、idf.py 编译与 esptool 串口烧录
 │       ├── firmware.rs       # HEX/ELF/BIN 固件段解析（回读校验与容量统计）
 │       ├── protection.rs     # STM32 / GD32 读保护解除与加锁（两种后端共用）
+│       ├── chip.rs           # 各系列芯片的内核、复位标志与看门狗冻结寄存器
+│       ├── capability.rs     # 各芯片能用什么、替代办法与推荐步骤
 │       ├── progress.rs       # 编译/烧录任务进度
 │       ├── elf.rs / svd.rs   # ELF/DWARF 符号行号解析与 CMSIS-SVD 位域解码
 │       ├── discover.rs       # 注册表与 SetupAPI USB/工具链自动探测
@@ -75,6 +91,7 @@ Windows x64 嵌入式 AI 闭环硬件在环（HIL）开发与调试工作台。�
 │   ├── WaveformDock.tsx      # 多通道交互示波器波形控件
 │   ├── ConnectionSettings.tsx# 折叠式板卡预设与动态串口扫描器
 │   ├── api.ts                # Tauri IPC / HTTP 双通道客户端
+│   ├── DevicePanel.tsx / devices.ts # 多设备切换与管理
 │   ├── projectConfig.ts      # 换工程时的配置归属与清理规则
 │   ├── logUtils.ts / plotUtils.ts / boardPresets.ts / types.ts / style.css
 ├── src-tauri/                # Tauri 2 桌面壳（直接构建为 ProbeDock.exe，内嵌前端资源与 --capture 兜底）
@@ -122,7 +139,7 @@ command = 'D:\ProbeDock\trace-capture.exe'
 args = ["--mcp"]
 ```
 
-完整 32 个工具清单、参数说明与闭环用法请查阅 [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md)。
+完整 34 个工具清单、参数说明与闭环用法请查阅 [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md)。
 
 ---
 

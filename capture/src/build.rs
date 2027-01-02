@@ -1,5 +1,6 @@
 use crate::discover::{discover_environment, discover_tooling, ToolingDiscovery};
 use crate::elf::resolve_rtt_address;
+use crate::espidf;
 use crate::keil::{
     hex_is_current,
     build_uvprojx, inspect_uvprojx, normalize_jlink_device, parse_keil_build_log,
@@ -25,6 +26,7 @@ pub enum ProjectKind {
     Cbuild,
     Iar,
     Cargo,
+    EspIdf,
     Custom,
 }
 
@@ -37,6 +39,7 @@ impl ProjectKind {
             Self::Cbuild => "cbuild",
             Self::Iar => "iar",
             Self::Cargo => "cargo",
+            Self::EspIdf => "esp_idf",
             Self::Custom => "custom",
         }
     }
@@ -76,6 +79,7 @@ pub struct BuildRequest<'a> {
     pub custom_build_cmd: Option<&'a str>,
     pub custom_firmware_path: Option<&'a str>,
     pub device_hint: Option<&'a str>,
+    pub custom_idf_path: Option<&'a str>,
 }
 
 pub fn detect_project_kind(
@@ -135,8 +139,8 @@ pub fn detect_project_kind(
                 return Ok(found);
             }
         }
-        // Auto scan order inside directory: uvprojx -> uvmpw -> CMakeLists.txt -> csolution.yml -> ewp -> Cargo.toml
-        for candidate_kind in ["keil", "keil_uvmpw", "cmake", "cbuild", "iar", "cargo"] {
+        // Auto scan order inside directory: uvprojx -> uvmpw -> CMakeLists.txt (ESP-IDF / plain) -> csolution.yml -> ewp -> Cargo.toml
+        for candidate_kind in ["keil", "keil_uvmpw", "esp_idf", "cmake", "cbuild", "iar", "cargo"] {
             if let Some(found) = find_matching_in_dir(&p, candidate_kind) {
                 return Ok(found);
             }
@@ -180,6 +184,9 @@ fn classify_project_file(p: &Path) -> Result<(ProjectKind, PathBuf), String> {
     } else if ext == "uvmpw" {
         ProjectKind::KeilUvmpw
     } else if fname == "cmakelists.txt" {
+        if let Some(root) = espidf::project_root_file(p) {
+            return Ok((ProjectKind::EspIdf, root));
+        }
         ProjectKind::Cmake
     } else if fname.ends_with(".csolution.yml")
         || fname.ends_with(".csolution.yaml")
@@ -213,6 +220,7 @@ fn find_matching_in_dir(dir: &Path, kind_name: &str) -> Option<(ProjectKind, Pat
                 "cmake" | "gcc" | "arm-gcc" => k == ProjectKind::Cmake,
                 "cbuild" | "cmsis" => k == ProjectKind::Cbuild,
                 "iar" => k == ProjectKind::Iar,
+                "esp_idf" | "esp-idf" | "idf" => k == ProjectKind::EspIdf,
                 "cargo" | "rust" => k == ProjectKind::Cargo,
                 _ => false,
             };
@@ -528,6 +536,7 @@ pub fn inspect_project(
             presets: Vec::new(),
             notes: vec!["Rust Embedded Cargo 工程".to_owned()],
         }),
+        ProjectKind::EspIdf => Ok(espidf::inspect(&proj_path)),
         ProjectKind::Custom => Ok(UnifiedProjectInfo {
             kind: kind.as_str().to_owned(),
             project_path: proj_path.display().to_string(),
@@ -552,6 +561,9 @@ pub fn inspect_project(
 pub fn build_project(req: BuildRequest<'_>) -> Result<BuildResult, String> {
     let (kind, proj_path) =
         detect_project_kind(req.project_path, req.toolchain, req.custom_build_cmd)?;
+    if kind == ProjectKind::EspIdf {
+        return espidf::build(&proj_path, &req);
+    }
     let tooling = discover_tooling();
     match kind {
         ProjectKind::KeilUvprojx => build_uvprojx(
@@ -566,6 +578,7 @@ pub fn build_project(req: BuildRequest<'_>) -> Result<BuildResult, String> {
         ProjectKind::Cbuild => build_cbuild(&proj_path, &req, &tooling),
         ProjectKind::Iar => build_iar(&proj_path, &req, &tooling),
         ProjectKind::Cargo => build_cargo(&proj_path, &req, &tooling),
+        ProjectKind::EspIdf => unreachable!("handled above"),
         ProjectKind::Custom => build_custom(&proj_path, &req, &tooling),
     }
 }
@@ -1495,7 +1508,7 @@ fn collect_recent_recursive(
     }
 }
 
-fn tail_lines(text: &str, max_lines: usize) -> String {
+pub(crate) fn tail_lines(text: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
@@ -1842,6 +1855,7 @@ Total number of warnings: 1
             custom_uv4_path: None,
             custom_build_cmd: None,
             custom_firmware_path: fw,
+            custom_idf_path: None,
             device_hint: None,
         };
         finalize_generic_build(

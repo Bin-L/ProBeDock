@@ -42,6 +42,18 @@ pub fn probe_rs_device_candidates(raw: &str) -> Vec<String> {
     out
 }
 
+/// probe-rs 的内置目标库是否收录该型号。未编译该后端时为 None。
+#[cfg(feature = "probe-rs-backend")]
+pub fn has_builtin_target(device: &str) -> Option<bool> {
+    let registry = probe_rs::config::Registry::from_builtin_families();
+    Some(probe_rs_device_candidates(device).iter().any(|c| registry.get_target_by_name(c).is_ok()))
+}
+
+#[cfg(not(feature = "probe-rs-backend"))]
+pub fn has_builtin_target(_device: &str) -> Option<bool> {
+    None
+}
+
 /// 已打开的探针是否就是这次请求指定的那一个。选择器可能是 `VID:PID:SN`、`VID:PID` 或单独的序列号。
 pub fn probe_selector_matches(active: Option<&str>, wanted: Option<&str>) -> bool {
     let clean = |s: &str| {
@@ -204,7 +216,7 @@ mod imp {
     use crate::elf::{resolve_rtt_address, ElfSymbolizer};
     use crate::jlink::{
         analyze_cortex_m, can_skip_flash, compute_file_sha256, connection_mismatch,
-        decode_rtt_mode, dwt_clear_watchpoint, dwt_set_watchpoint, freeze_stm32_watchdogs,
+        decode_rtt_mode, dwt_clear_watchpoint, dwt_set_watchpoint,
         is_cortex_m_cpuid, normalize_reset_mode, CoreSample, FlashIdentity, RttChannelInfo, DHCSR,
         DHCSR_S_RESET_ST, HOST_RESET_GRACE,
     };
@@ -616,6 +628,17 @@ mod imp {
             c.architecture() == Architecture::Arm
                 && c.read_word_32(0xE000_ED00).is_ok_and(is_cortex_m_cpuid)
         });
+        // 断点、单步和暂停都可能超过看门狗周期，连接时先冻结；该设置在系统复位后仍保留。
+        if cortex_m {
+            if let Ok(core) = session.core(0) {
+                let cell = std::cell::RefCell::new(core);
+                crate::chip::freeze_watchdogs(
+                    Some(&params.device),
+                    &mut |a| cell.borrow_mut().read_word_32(a as u64).map_err(|e| e.to_string()),
+                    &mut |a, v| cell.borrow_mut().write_word_32(a as u64, v).map_err(|e| e.to_string()),
+                );
+            }
+        }
         let now = Instant::now();
         Ok(ActiveSession {
             session,
@@ -993,7 +1016,7 @@ mod imp {
         } else if cortex_m {
             {
                 let cell = std::cell::RefCell::new(&mut core);
-                freeze_stm32_watchdogs(
+                crate::chip::freeze_watchdogs(
                     Some(&device),
                     &mut |addr| {
                         cell.borrow_mut().read_word_32(addr as u64).map_err(|e| e.to_string())

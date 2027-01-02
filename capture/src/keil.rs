@@ -4,6 +4,7 @@ use regex::Regex;
 use roxmltree::Document;
 use serde::Serialize;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -307,6 +308,15 @@ pub(crate) fn wait_child_with_timeout(
     timeout_secs: u64,
     label: &str,
 ) -> Result<(Option<i32>, bool), String> {
+    wait_child_polled(cmd, timeout_secs, label, &mut || {})
+}
+
+fn wait_child_polled(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    label: &str,
+    poll: &mut dyn FnMut(),
+) -> Result<(Option<i32>, bool), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -319,12 +329,13 @@ pub(crate) fn wait_child_with_timeout(
     #[cfg(windows)]
     let _job_guard = WinJobGuard::create_and_assign(&child);
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(5, 600));
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(5, 1800));
     let mut timed_out = false;
     let exit_code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
             Ok(None) => {
+                poll();
                 if Instant::now() >= deadline {
                     timed_out = true;
                     let _ = child.kill();
@@ -346,6 +357,16 @@ pub(crate) fn run_command_captured(
     timeout_secs: u64,
     label: &str,
 ) -> Result<(Option<i32>, bool, String), String> {
+    run_command_polled(cmd, timeout_secs, label, &mut |_| {})
+}
+
+/// 同 [`run_command_captured`]，运行期间把新输出交给 `on_output`，用于显示进度。
+pub(crate) fn run_command_polled(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    label: &str,
+    on_output: &mut dyn FnMut(&str),
+) -> Result<(Option<i32>, bool, String), String> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let out_file = std::env::temp_dir().join(format!(
         "tracebench_cmd_out_{}_{}.log",
@@ -363,7 +384,21 @@ pub(crate) fn run_command_captured(
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
-    let res = wait_child_with_timeout(cmd, timeout_secs, label);
+    let mut seen = 0u64;
+    let res = wait_child_polled(cmd, timeout_secs, label, &mut || {
+        let mut chunk = Vec::new();
+        let read = fs::File::open(&out_file).and_then(|mut f| {
+            f.seek(SeekFrom::Start(seen))?;
+            f.read_to_end(&mut chunk)
+        });
+        if read.is_ok_and(|n| n > 0) {
+            // 只交出完整的行，避免把一个地址或步数从中间截断。
+            if let Some(end) = chunk.iter().rposition(|b| matches!(b, b'\n' | b'\r')) {
+                seen += end as u64 + 1;
+                on_output(&String::from_utf8_lossy(&chunk[..=end]));
+            }
+        }
+    });
     let output = fs::read(&out_file)
         .map(|b| decode_windows_text(&b))
         .unwrap_or_default();

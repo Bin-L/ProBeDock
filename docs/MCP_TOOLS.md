@@ -1,4 +1,4 @@
-# ProbeDock MCP 工具参考手册（32 工具）
+# ProbeDock MCP 工具参考手册（34 工具）
 
 ProbeDock 通过 `trace-capture.exe --mcp` 对外暴露标准 JSON-RPC 2.0（`protocolVersion: "2025-06-18"`）stdio MCP 服务。当桌面工作台尚未打开时，首次调用工具会自动静默拉起 `127.0.0.1:37651` 后台服务；若桌面端已在运行，AI 工程师与桌面 UI **实时共享同一硬件连接、Epoch 状态与录制日志**。
 
@@ -30,21 +30,34 @@ args = ["--mcp"]
 ## 典型 AI 硬件在环闭环流程
 
 1. **`get_status`**（可选 `refresh: true`）→ 获取本机探测到的 J-Link DLL、Keil/CMake/CubeCLT 路径、在线 USB 探针与可用 COM 口。
-2. **`inspect_project`** → 解析工程文件（`.uvprojx` / `.uvmpw` / `CMakeLists.txt` / `*.csolution.yml` / `*.ewp` / `Cargo.toml`）或 `.elf/.axf`，自动提取芯片型号、构建产物与 `_SEGGER_RTT` 地址。
-3. **`connect`** → 建立 `J-Link DLL` / `probe-rs` RTT 直连与/或 `UART COM` 串口采集（支持文本行与 Raw HEX）。
-4. **`build_firmware`** + **`flash_and_run`** → 编译并烧录（与上次固件相同且回读一致时跳过擦写直接复位；编译失败后拒绝烧录旧产物），自动递增 **Epoch** 并重新挂载 RTT。
-5. **`send_input`** + **`expect_logs`** / **`wait_for_log`** → 下发交互命令并等待有序期望日志序列；若命中 `fail_patterns`（如 `HardFault` / `ASSERT`）立即失败返回，超时时默认自动采样一次 CPU 现场（会短暂暂停 CPU，电机、电源类设备请关闭）。省略 `after` 时只看最近一次上位机动作之后的输出。
-6. **`diagnose_target`** / **`read_peripheral`** / **`read_variable`** → 读取 Cortex-M 核心寄存器、Fault 状态字、栈帧反解、SVD 外设寄存器位域或全局变量符号，定位根因后修改代码进入下一轮验证。
+2. **`get_capabilities`** → 查看这颗芯片和调试器能做什么，按其中的推荐步骤选择调试方式。例如 ESP32 走串口日志，没有断点；SWO 只有 J-Link 可用。对不支持的操作，接口会拒绝并说明替代办法。
+3. **`inspect_project`** → 解析工程文件（`.uvprojx` / `.uvmpw` / `CMakeLists.txt` / `*.csolution.yml` / `*.ewp` / `Cargo.toml`）或 `.elf/.axf`，自动提取芯片型号、构建产物与 `_SEGGER_RTT` 地址。
+4. **`connect`** → 建立 `J-Link DLL` / `probe-rs` RTT 直连与/或 `UART COM` 串口采集（支持文本行与 Raw HEX）。
+5. **`build_firmware`** + **`flash_and_run`** → 编译并烧录（与上次固件相同且回读一致时跳过擦写直接复位；编译失败后拒绝烧录旧产物），自动递增 **Epoch** 并重新挂载 RTT。
+6. **`send_input`** + **`expect_logs`** / **`wait_for_log`** → 下发交互命令并等待有序期望日志序列；若命中 `fail_patterns`（如 `HardFault` / `ASSERT`）立即失败返回，超时时默认自动采样一次 CPU 现场（会短暂暂停 CPU，电机、电源类设备请关闭）。省略 `after` 时只看最近一次上位机动作之后的输出。
+7. **`diagnose_target`** / **`read_peripheral`** / **`read_variable`** → 读取 Cortex-M 核心寄存器、Fault 状态字、栈帧反解、SVD 外设寄存器位域或全局变量符号，定位根因后修改代码进入下一轮验证。
+
+### 一个产品多颗芯片
+
+产品里有多颗芯片（如 ESP32-S3 + STM32）时，用 `manage_devices` 查看或添加设备，其他工具用 `device_name` 指明针对哪一颗：
+
+- `inspect_project`、`connect`、`build_firmware`、`flash_and_run`、`set_framing`：先切换到该设备再执行。
+- 复位、发送、内存、变量、外设、断点、SWO、供电、诊断等直接操作硬件的工具：探针或串口当前连着别的设备时返回错误，不会执行。
+- `read_logs`、`wait_for_log`、`expect_logs`、`summarize_logs`、`compare_epochs`：只看该设备的日志。
+
+探针和串口各能连接一路，可以分属不同设备。省略 `device_name` 时使用当前设备。
 
 ---
 
 ## 工具列表总览
 
-### 一、环境与工程探测（2 个）
+### 一、环境、工程与设备（4 个）
 | 工具名 | 作用 | 主要参数 |
 | :--- | :--- | :--- |
 | `get_status` | 获取服务状态、环境探测（J-Link/Keil/CubeCLT/CMake/GCC/Cargo）、在线探针、串口、RTT 通道与 Epoch | `auto_start`, `refresh` |
 | `inspect_project` | 解析工程工作区或 `.elf/.axf` 固件，提取构建目标、设备名与 RTT 符号地址 | `path`*, `toolchain` |
+| `get_capabilities` | 列出每颗芯片的功能能否使用（`support` 为 `yes` / `limited` / `no`）、前提条件、替代办法，以及常见目标的推荐步骤和注意事项 | `device_name` |
+| `manage_devices` | 查看、添加、切换、改名或删除产品里的设备；每个设备各存一套工程、芯片、探针与串口设置。第一次添加时用 `current_name` 给现有设置命名 | `action`* (`list` / `add` / `switch` / `rename` / `remove`), `name`, `new_name`, `current_name` |
 
 ### 二、连接与硬件控制（6 个）
 | 工具名 | 作用 | 主要参数 |
@@ -59,8 +72,8 @@ args = ["--mcp"]
 ### 三、编译与烧录（2 个）
 | 工具名 | 作用 | 主要参数 |
 | :--- | :--- | :--- |
-| `build_firmware` | 执行固件编译（Keil / CMake / cbuild / IAR / Cargo / custom），返回结构化错误/警告与内存增量。CMake 多目标用 `preset::target`；产物不唯一时 `firmware_path` 为 `null`，原因见 `artifact_note` | `project_path`, `toolchain`, `target_name`, `uv4_path`, `custom_build_cmd`, `rebuild`, `timeout_secs` |
-| `flash_and_run` | 烧录 `.hex/.axf/.elf/.bin`，自动解析 RTT 地址、清理旧魔数并等待 Bootloader 跳转初始化后挂载 RTT，推进 Epoch。探针、芯片或接口与当前连接不同会先重连；大固件可能需要几分钟，进度见 `get_status` 的 `job`。`unlock_protection` 解除 STM32 / GD32 读保护（**全片擦除**，应先征得用户同意）；`lock_after` 烧录后加 RDP Level 1 并断开调试器，目标需重新上电；两者省略时采用设置值，结果见 `protection` | `firmware_path`, `elf_path`, `map_path`, `base_addr`, `rtt_address`, `device`, `probe_backend`, `force`, `unlock_protection`, `lock_after` 等 |
+| `build_firmware` | 执行固件编译（Keil / CMake / ESP-IDF / cbuild / IAR / Cargo / custom），返回结构化错误/警告与内存增量。CMake 多目标用 `preset::target`；产物不唯一时 `firmware_path` 为 `null`，原因见 `artifact_note`。ESP-IDF 首次编译需要几分钟，默认超时 1800 秒 | `project_path`, `toolchain`, `target_name`, `uv4_path`, `custom_build_cmd`, `rebuild`, `timeout_secs` |
+| `flash_and_run` | 烧录 `.hex/.axf/.elf/.bin`，自动解析 RTT 地址、清理旧魔数并等待 Bootloader 跳转初始化后挂载 RTT，推进 Epoch。探针、芯片或接口与当前连接不同会先重连；大固件可能需要几分钟，进度见 `get_status` 的 `job`。`unlock_protection` 解除 STM32 / GD32 读保护（**全片擦除**，应先征得用户同意）；`lock_after` 烧录后加 RDP Level 1 并断开调试器，目标需重新上电；两者省略时采用设置值，结果见 `protection`。ESP-IDF 工程经串口烧录上次编译的全部分区，`app_only` 只更新程序；串口日志会自动让出并接回 | `firmware_path`, `elf_path`, `map_path`, `base_addr`, `rtt_address`, `device`, `probe_backend`, `force`, `unlock_protection`, `lock_after`, `app_only`, `uart_port`, `flash_baud` 等 |
 
 ### 四、日志交互、断言与会话管理（10 个）
 | 工具名 | 作用 | 主要参数 |

@@ -26,6 +26,8 @@ export interface LogFilterOptions {
   sourceFilter?: "ALL" | Source;
   channelFilter?: string;
   epochFilter?: string;
+  /** 只看某个设备；没有标注设备的行（如会话标记）始终保留。 */
+  deviceFilter?: string;
   severity?: "ALL" | "WARN+" | "ERROR";
   query?: string;
   exclude?: string;
@@ -242,7 +244,8 @@ export function formatRowDisplayText(r: Row, textOverride?: string): string {
 export function formatLogCopyLine(r: Row): string {
   const badge = formatRowBadgeLabel(r);
   const dir = rowDirection(r);
-  const tag = dir ? `${badge} ${dir.toUpperCase()}` : badge;
+  const source = r.device ? `${r.device} ${badge}` : badge;
+  const tag = dir ? `${source} ${dir.toUpperCase()}` : source;
   return `[${formatClock(r.ts)}] [${tag}] ${formatRowDisplayText(r)}`;
 }
 
@@ -261,6 +264,7 @@ export function filterRows(
   const targetChannel =
     opts.channelFilter && opts.channelFilter !== "ALL" ? Number(opts.channelFilter) : null;
 
+  const targetDevice = opts.deviceFilter && opts.deviceFilter !== "ALL" ? opts.deviceFilter : null;
   const hasTextFilter = Boolean((opts.query ?? "").trim() || excPattern);
   const filtered = rows.filter((r) => {
     const transport = rowTransport(r);
@@ -269,6 +273,9 @@ export function filterRows(
       if (!systemEvent && !(opts.keepEpochBanners && isEpochBanner(r) && !hasTextFilter)) {
         return false;
       }
+    }
+    if (targetDevice !== null && r.device && r.device !== targetDevice) {
+      return false;
     }
     if (targetEpoch !== null && (r.epoch ?? 1) !== targetEpoch) {
       return false;

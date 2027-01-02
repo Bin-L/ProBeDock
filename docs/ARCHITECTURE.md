@@ -27,11 +27,14 @@
 
 1. **后端守护进程（`capture/`）**：
    - **`lib.rs`**：单实例 HTTP 服务（默认绑定 `127.0.0.1:37651`）、`LogStore` 内存 4000 行环形缓存 + `.jsonl` 磁盘落盘回溯、Epoch 轮次切换与设备自行重启检测（60 秒内合计约 4 次启动即告警，上位机复位不计入）；为 `Row` 维护可选 `direction`（`"tx"` / `"rx"`）并在 `compact=1` 输出 `[#id UART TX]` / `[#id RTT#ch RX]` 等方向标签，并在回放筛选上保持同步。`last_build` 记录最近一次编译的工程、目标与产物，烧录、RTT 定位和符号解析都据此取文件；编译、烧录等硬件任务由任务锁互斥，进度见 `/api/status` 的 `job`。
+     - **多设备**：配置顶层字段是当前设备的设置，`devices` 保存各设备档案，切换时互换。探针与串口链路各记录所属设备（`Link::{Probe,Uart}`），入库的 `Row.device` 取自链路归属而非当前设备，因此切换设备不影响已连接链路的标记、符号解析和分帧。请求带 `device_name` 时由 `route_to_device` 统一处理：连接、编译、烧录先切换设备，直接操作硬件的请求核对链路归属。重启检测按设备分开计数。
    - **`jlink.rs` / `probe.rs`**：双调试探针引擎。优先通过 `libloading` 动态加载系统探索到的 `JLink_x64.dll`；在 `Flash` / `Reset` 放行前通过 `clear_rtt_magic_if_present` + `wait_rtt_magic_ready` 兼容带 Bootloader 跳转的固件，确保完整识别多通道 RTT 描述符；当未指定或使用通用 CMSIS-DAP / ST-Link / WCH-Link / RISC-V 时路由至 `probe-rs`。两者共用固件回读校验、DWT 观察点编码（区分 ARMv7-M / ARMv8-M）与 Cortex-M 现场分析，并轮询 `DHCSR.S_RESET_ST` 发现芯片自行复位。
    - **`protection.rs`**：STM32 / GD32 读保护。`prepare` 在擦写前核对芯片 ID、内核与选项字节布局，读取保护级别并按需解除，`lock_after_flash` 回读校验后写入 Level 1；两后端只实现寄存器读写、复位和重连。其余选项位保持原值，任何路径都不写 Level 2。
+   - **`chip.rs` / `capability.rs`**：`chip.rs` 是各系列的差异表（内核、复位标志寄存器、看门狗冻结寄存器），两种后端共用；没有核对过资料的系列留空。`capability.rs` 结合芯片、后端、工程和连接生成功能清单，`get_capabilities` 与接口拦截使用同一份数据。新增芯片系列时改这两处。
    - **`firmware.rs` / `progress.rs`**：HEX/ELF/BIN 段解析，以及编译、烧录的任务进度。
    - **`input.rs`**：Windows 异步/同步混合 COM 口读写管理器（`UartManager::start` 在 600ms 内直报打开失败、`stop` 同步回收 OS 串口句柄）以及 Telnet RTT IAC 过滤与 UTF-8 安全分帧器。
    - **`build.rs` / `keil.rs`**：统一工程识别与构建输出解析器（Keil UV4、CMake File API `codemodel-v2`、CMSIS `cbuild`、IAR `iarbuild`、Rust `Cargo`）。
+   - **`espidf.rs`**：查找 ESP-IDF（手动指定 → 上次编译所用 → `IDF_PATH` → 安装器登记文件），用 `idf_tools.py export` 取得环境后调用 `idf.py build`。烧录内容取自编译生成的 `flasher_args.json`，只接受白名单内的参数，启用 Flash 加密时拒绝；烧录前释放串口，结束后接回。
    - **`elf.rs` / `svd.rs`**：基于 `object` + `addr2line` + `gimli` 的 ELF/AXF 符号和行号提取，以及基于 `svd-parser` 的 CMSIS-SVD 派生外设与寄存器位域解码。
 2. **桌面壳（`src-tauri/`）**：
    - [Cargo.toml](../src-tauri/Cargo.toml) 直接定义 `[[bin]] name = "ProbeDock"`；[main.rs](../src-tauri/src/main.rs) 将前端打包产物静态内嵌，通过 `ensure_daemon()` 优先复用同目录 `trace-capture.exe --serve`，找不到时以自身 `--capture --serve` 兜底启动，`read_logs` 支持透传 `limit` 与 `tail`。
@@ -39,6 +42,7 @@
 3. **前端工作台（`src/`）**：
    - [main.tsx](../src/main.tsx)：顶层连接栏、可折叠动作条、左右悬浮覆盖配置/检查器抽屉、`MemoLogRow` + 虚拟化 `LogStreamPane`（前缀和偏移 + 行高缓存 + `ResizeObserver` 护栏 + 按当前视图剪枝 `filterRows` + 链式非重入轮询 + 首帧 `tail=1000`）、`↗ 发送` / `↙ 接收` 行标记、以及右上角自动消退通知栈。
    - [WaveformDock.tsx](../src/WaveformDock.tsx) & [plotUtils.ts](../src/plotUtils.ts)：Canvas 多通道示波器渲染引擎，支持 `叠加 / 分轨 / 共享Y轴` 三模式、图例悬停高亮、`全显` 一键恢复、平直线防遮挡错开、不可变 `frozenSamples` 暂停快照（跨 `4000` 点环形淘汰依然定格并精确计数）、零分配 `summarizeTelemetrySeries`，以及 `collectChannelPoints` 对窗口外孤立单点的过滤；横轴可在真实时间与样本序号间切换。
+   - [DevicePanel.tsx](../src/DevicePanel.tsx) & [devices.ts](../src/devices.ts)：设备切换标签与设备管理卡片。
    - [projectConfig.ts](../src/projectConfig.ts)：换工程时清空旧工程的目标、芯片、RTT 地址、SVD 与固件路径。执行编译、烧录、连接前先提交界面配置，AI 端修改配置后界面自动跟随。
 
 ---
@@ -55,7 +59,7 @@
 - `GET /`：返回内置单文件网页版 `ProbeDock.html`
 - `GET /api/status`（可选 `?refresh=1`）：返回环境探测、配置、探针、RTT 通道与当前 Epoch
 - `GET /api/ports` / `GET /api/probes`：枚举可用串口 / 在线探针
-- `GET /api/logs`：按游标读取日志（支持 `after`, `session`, `limit`, `tail`, `epoch`, `source`, `channel`, `contains`, `raw`, `compact`）
+- `GET /api/logs`：按游标读取日志（支持 `after`, `session`, `limit`, `tail`, `epoch`, `source`, `device`, `channel`, `contains`, `raw`, `compact`）
 - `GET /api/logs/summarize` / `GET /api/logs/compare`：日志模板汇总与跨 Epoch 对比
 - `GET /api/wait` / `POST /api/expect` / `POST /api/snapshot`：日志模式等待、序列断言与全局快照
 - `GET /api/sessions` / `GET /api/sessions/read` / `POST /api/session/mark`：历史 `.jsonl` 列举、分页回放与插入 Epoch 标记
@@ -65,6 +69,8 @@
 - `POST /api/uart/connect` / `POST /api/uart/disconnect` / `POST /api/uart/lines`：单独打开/关闭串口与控制 DTR/RTS
 - `POST /api/connect` / `POST /api/disconnect`：一键全连（一端失败返回 `partial_warning` 不阻断另一端）或全断
 - `POST /api/send` / `POST /api/framing`：发送 RTT/UART 数据与在线切换 `line`/`raw` 帧模式
+- `GET /api/capabilities`（可选 `?device=`）：各设备的功能清单、替代办法与推荐步骤
+- `GET /api/devices` / `POST /api/devices`：列出设备；添加、切换、改名或删除
 - `GET /api/config` / `POST /api/config`：读取与持久化全局配置
 - `POST /api/project/inspect` / `POST /api/build` / `POST /api/flash`：工程解析、编译与烧录（回读一致才跳过擦写）
 - `POST /api/target/reset` / `halt` / `go` / `diagnose` / `power`：目标运行控制、Fault 现场抓取与 5V 供电（或外部电源脚本）

@@ -6,6 +6,8 @@ export interface Row {
   ts: number;
   epoch?: number;
   source: Source;
+  /** 多设备时，这一行来自哪个设备。 */
+  device?: string;
   direction?: Direction;
   channel?: number;
   channel_name?: string;
@@ -58,6 +60,21 @@ export interface AppConfig {
   auto_unlock_protection?: boolean;
   auto_lock_protection?: boolean;
   recordings_max_mb?: number;
+  toolchain?: string | null;
+  flash_baud?: number;
+  idf_path?: string | null;
+  active_device?: string | null;
+}
+
+export interface DeviceSummary {
+  name: string;
+  active: boolean;
+  device: string | null;
+  project_path: string | null;
+  uart_port: string | null;
+  esp_idf: boolean;
+  holds_probe: boolean;
+  holds_uart: boolean;
 }
 
 export interface JobProgress {
@@ -156,6 +173,7 @@ export interface DaemonStatus {
     last: number;
     in_memory: number;
     reset_loop_detected?: boolean;
+    reset_loop_devices?: string[];
     device_reset_count?: number;
     write_error?: string | null;
   };
@@ -199,6 +217,13 @@ export interface DaemonStatus {
   probes_error?: string | null;
   environment: EnvironmentSummary;
   job?: JobProgress | null;
+  devices?: DeviceSummary[];
+  probe_device?: string | null;
+  uart_device?: string | null;
+  /** 当前工程是 ESP-IDF 工程：经串口烧录，不使用调试探针。 */
+  esp_idf?: boolean;
+  /** 当前芯片不能自动加解读保护的原因；支持时为空。 */
+  protection_unsupported?: string | null;
   exe_path?: string | null;
 }
 
@@ -346,6 +371,9 @@ export interface ProtectionReport {
 }
 
 export interface FlashResult {
+  tool?: string;
+  app_only?: boolean;
+  note?: string | null;
   protection?: ProtectionReport | null;
   firmware_path: string;
   elf_path: string | null;

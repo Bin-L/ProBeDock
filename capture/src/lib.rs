@@ -1,7 +1,10 @@
 pub mod build;
+pub mod capability;
+pub mod chip;
 pub mod config;
 pub mod discover;
 pub mod elf;
+pub mod espidf;
 pub mod firmware;
 mod http_auth;
 pub mod input;
@@ -17,8 +20,10 @@ use build::{
     build_project, detect_project_kind, inspect_project, shell_command,
     BuildRequest as MultiBuildRequest,
 };
-use config::{default_config_path, default_recordings_dir, load_config, save_config, AppConfig, LastBuild};
-use discover::{discover_environment, list_serial_ports, EnvironmentSummary};
+use config::{
+    default_config_path, default_recordings_dir, load_config, same_name, save_config, AppConfig, LastBuild,
+};
+use discover::{discover_environment, list_serial_ports, list_usb_probes, EnvironmentSummary};
 use elf::{
     compute_footprint, find_symbol, inspect_elf, list_symbols, resolve_rtt_address,
     ElfSymbolizer, MemoryFootprint,
@@ -112,6 +117,9 @@ pub struct Row {
     #[serde(default = "default_epoch")]
     pub epoch: u64,
     pub source: String,
+    /// 多设备时，这一行来自哪个设备。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,10 +143,58 @@ pub struct LogQuery {
     pub tail: Option<usize>,
     pub epoch: Option<u64>,
     pub source: Option<String>,
+    pub device: Option<String>,
     pub channel: Option<u32>,
     pub contains: Option<String>,
     pub include_raw: bool,
     pub compact: bool,
+}
+
+/// 硬件链路。同一时间各有一条，可以分属不同设备（如 STM32 走探针、ESP32 走串口）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Probe,
+    Uart,
+}
+
+impl Link {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Probe => "调试探针",
+            Self::Uart => "串口",
+        }
+    }
+
+    fn of_source(source: &str) -> Option<Self> {
+        match source {
+            "RTT" | "SWO" => Some(Self::Probe),
+            "UART" => Some(Self::Uart),
+            _ => None,
+        }
+    }
+}
+
+/// 日志筛选范围：来源与设备。只按来源筛选时可直接传 `Option<&str>`。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Scope<'a> {
+    pub source: Option<&'a str>,
+    pub device: Option<&'a str>,
+}
+
+impl<'a> From<Option<&'a str>> for Scope<'a> {
+    fn from(source: Option<&'a str>) -> Self {
+        Self { source, device: None }
+    }
+}
+
+impl Scope<'_> {
+    fn matches(&self, r: &Row) -> bool {
+        self.source
+            .is_none_or(|s| s.eq_ignore_ascii_case("ALL") || r.source.eq_ignore_ascii_case(s))
+            && self
+                .device
+                .is_none_or(|d| r.device.as_deref().is_some_and(|x| same_name(x, d)))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -151,6 +207,8 @@ pub struct ExpectRequest {
     pub fail_patterns: Option<Vec<String>>,
     pub regex: bool,
     pub source: Option<String>,
+    /// 只看某个设备的日志。
+    pub log_device: Option<String>,
     pub epoch: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub on_timeout_diagnose: Option<bool>,
@@ -185,6 +243,11 @@ fn default_boot_banner() -> &'static Regex {
 }
 
 pub fn is_crash_or_assert_line(text: &str) -> bool {
+    // ESP32 崩溃时的寄存器行：Xtensa 为 `PC      : 0x…`，RISC-V 为 `MEPC    : 0x…`。
+    static ESP_PC: OnceLock<Regex> = OnceLock::new();
+    if ESP_PC.get_or_init(|| Regex::new(r"^\s*(PC|MEPC)\s*:\s*0x").unwrap()).is_match(text) {
+        return true;
+    }
     let low = text.to_ascii_lowercase();
     (low.contains("0x") || low.contains("fault"))
         && (low.contains("hardfault")
@@ -195,6 +258,25 @@ pub fn is_crash_or_assert_line(text: &str) -> bool {
             || low.contains("panic")
             || low.contains("fatal")
             || low.contains("backtrace"))
+}
+
+#[derive(Default)]
+struct ResetTracker {
+    /// 本轮（上次上位机复位之后）已出现过的启动横幅模板；首次出现属于正常启动。
+    banners_seen: HashSet<String>,
+    recent: VecDeque<(u64, String)>,
+    count: u64,
+    last_ms: u64,
+    loop_alerted: bool,
+}
+
+impl ResetTracker {
+    /// 上位机主动复位/烧录后，之前累计的自行重启不再有效；累计次数保留。
+    fn begin_round(&mut self) {
+        self.banners_seen.clear();
+        self.recent.clear();
+        self.loop_alerted = false;
+    }
 }
 
 struct SessionInner {
@@ -208,12 +290,10 @@ struct SessionInner {
     /// 上位机最近一次动作（发送、复位、烧录、打标记）之前的最后一行，作为断言的默认起点。
     action_anchor: u64,
     boot_banner: Option<Regex>,
-    /// 本轮（上次上位机复位之后）已出现过的启动横幅模板；首次出现属于正常启动。
-    boot_banners_seen: HashSet<String>,
-    device_resets: VecDeque<(u64, String)>,
-    device_reset_count: u64,
-    last_device_reset_ms: u64,
-    reset_loop_alerted: bool,
+    /// 各设备的重启检测，键为设备名；单设备时为空串。
+    resets: BTreeMap<String, ResetTracker>,
+    probe_device: Option<String>,
+    uart_device: Option<String>,
     /// (行 id, 该行在 JSONL 中的起始偏移)，按 id 递增。
     disk_index: Vec<(u64, u64)>,
     disk_pos: u64,
@@ -233,11 +313,9 @@ impl SessionInner {
             unflushed: 0,
             action_anchor: 0,
             boot_banner: None,
-            boot_banners_seen: HashSet::new(),
-            device_resets: VecDeque::new(),
-            device_reset_count: 0,
-            last_device_reset_ms: 0,
-            reset_loop_alerted: false,
+            resets: BTreeMap::new(),
+            probe_device: None,
+            uart_device: None,
             disk_index: Vec::new(),
             disk_pos: 0,
             write_error: None,
@@ -251,47 +329,53 @@ impl SessionInner {
         i.checked_sub(1).map_or(0, |i| self.disk_index[i].1)
     }
 
-    /// 上位机主动复位/烧录：开始新一轮，之前累计的设备自复位不再有效。
-    fn begin_host_reset(&mut self) {
+    fn link_device(&self, link: Link) -> Option<&String> {
+        match link {
+            Link::Probe => self.probe_device.as_ref(),
+            Link::Uart => self.uart_device.as_ref(),
+        }
+    }
+
+    /// 上位机主动复位/烧录：开始新一轮。只影响被复位的设备，未指明时影响全部。
+    fn begin_host_reset(&mut self, device: Option<&str>) {
         self.epoch += 1;
         self.action_anchor = self.next_id - 1;
-        self.boot_banners_seen.clear();
-        self.device_resets.clear();
-        self.reset_loop_alerted = false;
+        for (name, tracker) in &mut self.resets {
+            if device.is_none_or(|d| same_name(d, name)) {
+                tracker.begin_round();
+            }
+        }
     }
 
     /// 记录一次设备自行重启，返回需要写入日志的提示。
-    fn note_device_reset(&mut self, signal: String, now: u64) -> Option<String> {
-        self.device_resets.push_back((now, signal.clone()));
-        while self
-            .device_resets
+    fn note_device_reset(&mut self, device: Option<&str>, signal: String, now: u64) -> Option<String> {
+        let t = self.resets.entry(device.unwrap_or_default().to_owned()).or_default();
+        t.recent.push_back((now, signal.clone()));
+        while t
+            .recent
             .front()
             .is_some_and(|(ts, _)| now.saturating_sub(*ts) > RESET_LOOP_WINDOW_MS)
         {
-            self.device_resets.pop_front();
+            t.recent.pop_front();
         }
         // 同一次重启可能打印多行横幅，也可能同时被内核标志捕获，2 秒内只算一次。
-        let is_new = now.saturating_sub(self.last_device_reset_ms) > 2_000;
+        let is_new = now.saturating_sub(t.last_ms) > 2_000;
         if is_new {
-            self.device_reset_count += 1;
+            t.count += 1;
         }
-        self.last_device_reset_ms = now;
+        t.last_ms = now;
 
-        let hits = self.device_resets.iter().filter(|(_, s)| *s == signal).count();
-        if hits >= RESET_LOOP_THRESHOLD && !self.reset_loop_alerted {
-            self.reset_loop_alerted = true;
+        let who = device.map_or_else(|| "设备".to_owned(), |d| format!("「{d}」"));
+        let hits = t.recent.iter().filter(|(_, s)| *s == signal).count();
+        if hits >= RESET_LOOP_THRESHOLD && !t.loop_alerted {
+            t.loop_alerted = true;
             return Some(format!(
-                "⚠ 检测到设备在 {} 秒内自行重启 >= {} 次（疑似看门狗 / HardFault 重启循环）",
+                "⚠ 检测到{who}在 {} 秒内自行重启 >= {} 次（疑似看门狗 / HardFault 重启循环）",
                 RESET_LOOP_WINDOW_MS / 1000,
                 RESET_LOOP_THRESHOLD
             ));
         }
-        is_new.then(|| {
-            format!(
-                "⚠ 设备自行重启（非上位机触发），本次会话累计 {} 次",
-                self.device_reset_count
-            )
-        })
+        is_new.then(|| format!("⚠ {who}自行重启（非上位机触发），本次会话累计 {} 次", t.count))
     }
 }
 
@@ -354,9 +438,51 @@ impl SessionStore {
         self.push_with_direction(source, direction, channel, channel_name, raw_text, bump_epoch)
     }
 
+    /// 写入一条与某条链路有关的系统消息，归到该链路所属的设备。
+    pub fn push_link_event(&self, link: Link, text: String, bump_epoch: bool) -> Row {
+        let device = self.link_device(link);
+        self.push_device_event(device, text, bump_epoch)
+    }
+
+    fn push_device_event(&self, device: Option<String>, text: String, bump_epoch: bool) -> Row {
+        self.push_row("SYS".into(), device, None, None, None, text, bump_epoch)
+    }
+
     pub fn push_with_direction(
         &self,
         source: String,
+        direction: Option<String>,
+        channel: Option<u32>,
+        channel_name: Option<String>,
+        raw_text: String,
+        bump_epoch: bool,
+    ) -> Row {
+        let link = Link::of_source(&source).or_else(|| {
+            // 上位机发送的内容记在 SYS 下，通道名标明了发往哪条链路。
+            direction.as_ref()?;
+            Some(if channel_name.as_deref() == Some("UART") { Link::Uart } else { Link::Probe })
+        });
+        let device = link.and_then(|l| self.link_device(l));
+        self.push_row(source, device, direction, channel, channel_name, raw_text, bump_epoch)
+    }
+
+    pub fn link_device(&self, link: Link) -> Option<String> {
+        self.inner.lock().unwrap().link_device(link).cloned()
+    }
+
+    pub fn set_link_device(&self, link: Link, device: Option<String>) {
+        let mut st = self.inner.lock().unwrap();
+        match link {
+            Link::Probe => st.probe_device = device,
+            Link::Uart => st.uart_device = device,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_row(
+        &self,
+        source: String,
+        device: Option<String>,
         direction: Option<String>,
         channel: Option<u32>,
         channel_name: Option<String>,
@@ -368,26 +494,26 @@ impl SessionStore {
         let (row, alerts) = {
             let mut st = self.inner.lock().unwrap();
             if bump_epoch {
-                st.begin_host_reset();
+                st.begin_host_reset(device.as_deref());
             }
             let reset_alert = if direction.as_deref() == Some("rx") {
-                Self::detect_boot_banner(&mut st, &source, &clean)
+                Self::detect_boot_banner(&mut st, device.as_deref(), &source, &clean)
             } else {
                 None
             };
             let flush = bump_epoch || source == "SYS";
             let (row, io_alert) =
-                self.append(&mut st, source, direction, channel, channel_name, clean, raw, flush);
+                self.append(&mut st, source, device.clone(), direction, channel, channel_name, clean, raw, flush);
             (row, [reset_alert, io_alert])
         };
         for text in alerts.into_iter().flatten() {
-            self.push_internal_alert(text);
+            self.push_device_alert(device.clone(), text);
         }
         self.notify.notify_all();
         row
     }
 
-    fn detect_boot_banner(st: &mut SessionInner, source: &str, text: &str) -> Option<String> {
+    fn detect_boot_banner(st: &mut SessionInner, device: Option<&str>, source: &str, text: &str) -> Option<String> {
         let hit = match st.boot_banner.as_ref() {
             Some(re) => re.is_match(text),
             None => default_boot_banner().is_match(text),
@@ -395,21 +521,31 @@ impl SessionStore {
         if !hit {
             return None;
         }
-        let key = format!("{source}|{}", normalize_log_template(text));
-        if st.boot_banners_seen.insert(key.clone()) {
+        // ESP32 把复位原因写在同一行（POWERON / TG0WDT_SYS_RST…），原因不同也是同一种启动横幅；
+        // 深度睡眠唤醒同样会打印，但属于正常工作流程。
+        let template = match text.trim_start().strip_prefix("rst:0x") {
+            Some(cause) if cause.to_ascii_uppercase().contains("SLEEP") => return None,
+            Some(_) => "rst".to_owned(),
+            None => normalize_log_template(text),
+        };
+        let key = format!("{source}|{template}");
+        let tracker = st.resets.entry(device.unwrap_or_default().to_owned()).or_default();
+        if tracker.banners_seen.insert(key.clone()) {
             return None;
         }
-        st.note_device_reset(key, now_ms())
+        st.note_device_reset(device, key, now_ms())
     }
 
     /// 调试后端读到内核复位标志（DHCSR.S_RESET_ST）且不是上位机触发时调用。
     pub fn note_core_reset(&self) {
-        let alert = {
+        let (device, alert) = {
             let mut st = self.inner.lock().unwrap();
-            st.note_device_reset("core".into(), now_ms())
+            let device = st.probe_device.clone();
+            let alert = st.note_device_reset(device.as_deref(), "core".into(), now_ms());
+            (device, alert)
         };
         if let Some(text) = alert {
-            self.push_internal_alert(text);
+            self.push_device_alert(device, text);
         }
     }
 
@@ -420,7 +556,9 @@ impl SessionStore {
         };
         let mut st = self.inner.lock().unwrap();
         st.boot_banner = re;
-        st.boot_banners_seen.clear();
+        for tracker in st.resets.values_mut() {
+            tracker.banners_seen.clear();
+        }
         Ok(())
     }
 
@@ -429,6 +567,7 @@ impl SessionStore {
         &self,
         st: &mut SessionInner,
         source: String,
+        device: Option<String>,
         direction: Option<String>,
         channel: Option<u32>,
         channel_name: Option<String>,
@@ -441,6 +580,7 @@ impl SessionStore {
             ts: now_ms(),
             epoch: st.epoch,
             source,
+            device,
             direction,
             channel,
             channel_name,
@@ -487,9 +627,13 @@ impl SessionStore {
     }
 
     fn push_internal_alert(&self, text: String) -> Row {
+        self.push_device_alert(None, text)
+    }
+
+    fn push_device_alert(&self, device: Option<String>, text: String) -> Row {
         let row = {
             let mut st = self.inner.lock().unwrap();
-            self.append(&mut st, "SYS".into(), None, None, None, text, None, true).0
+            self.append(&mut st, "SYS".into(), device, None, None, None, text, None, true).0
         };
         self.notify.notify_all();
         row
@@ -598,8 +742,10 @@ impl SessionStore {
                 let _ = w.flush();
                 *w = BufWriter::with_capacity(16 * 1024, file);
                 let banner = st.boot_banner.take();
+                let links = (st.probe_device.take(), st.uart_device.take());
                 *st = SessionInner::new(id, st.label.clone(), st.out_dir.clone(), path);
                 st.boot_banner = banner;
+                (st.probe_device, st.uart_device) = links;
             } else {
                 st.epoch += 1;
                 st.action_anchor = st.next_id - 1;
@@ -624,6 +770,12 @@ impl SessionStore {
         let st = self.inner.lock().unwrap();
         let first = st.rows.front().map_or(1, |r| r.id);
         let last = st.rows.back().map_or(0, |r| r.id);
+        let looping: Vec<&String> = st
+            .resets
+            .iter()
+            .filter(|(_, t)| t.loop_alerted && now_ms().saturating_sub(t.last_ms) <= RESET_LOOP_WINDOW_MS)
+            .map(|(name, _)| name)
+            .collect();
         json!({
             "session": st.id,
             "label": st.label,
@@ -632,9 +784,9 @@ impl SessionStore {
             "first": first,
             "last": last,
             "in_memory": st.rows.len(),
-            "reset_loop_detected": st.reset_loop_alerted
-                && now_ms().saturating_sub(st.last_device_reset_ms) <= RESET_LOOP_WINDOW_MS,
-            "device_reset_count": st.device_reset_count,
+            "reset_loop_detected": !looping.is_empty(),
+            "reset_loop_devices": looping,
+            "device_reset_count": st.resets.values().map(|t| t.count).sum::<u64>(),
             "write_error": st.write_error,
         })
     }
@@ -731,15 +883,24 @@ impl SessionStore {
                                 let dir = r["direction"].as_str();
                                 let ch_name = r["channel_name"].as_str();
                                 let txt = r["text"].as_str().unwrap_or("");
+                                let src = &match r["device"].as_str() {
+                                    Some(d) => format!("{d} {src}"),
+                                    None => src.to_owned(),
+                                };
+                                let is_sys = r["source"] == "SYS";
                                 match dir {
-                                    Some("tx") if src == "SYS" => {
-                                        let label = ch_name.unwrap_or(src);
+                                    Some("tx") if is_sys => {
+                                        let label = match (r["device"].as_str(), ch_name) {
+                                            (Some(d), Some(c)) => format!("{d} {c}"),
+                                            (None, Some(c)) => c.to_owned(),
+                                            _ => src.clone(),
+                                        };
                                         format!("[#{id} {label} TX] {txt}")
                                     }
                                     Some("rx") => {
-                                        if src == "RTT" {
+                                        if r["source"] == "RTT" {
                                             if let Some(ch) = r["channel"].as_u64() {
-                                                return format!("[#{id} RTT#{ch} RX] {txt}");
+                                                return format!("[#{id} {src}#{ch} RX] {txt}");
                                             }
                                         }
                                         format!("[#{id} {src} RX] {txt}")
@@ -788,10 +949,9 @@ impl SessionStore {
                 return false;
             }
         }
-        if let Some(ref src) = q.source {
-            if !src.eq_ignore_ascii_case("ALL") && !r.source.eq_ignore_ascii_case(src) {
-                return false;
-            }
+        let scope = Scope { source: q.source.as_deref(), device: q.device.as_deref() };
+        if !scope.matches(r) {
+            return false;
         }
         if let Some(ch) = q.channel {
             if r.channel != Some(ch) {
@@ -965,15 +1125,16 @@ impl SessionStore {
         }))
     }
 
-    pub fn wait_for_match(
+    pub fn wait_for_match<'a>(
         &self,
         after: u64,
         pattern: &str,
         use_regex: bool,
-        source: Option<&str>,
+        scope: impl Into<Scope<'a>>,
         epoch: Option<u64>,
         timeout_ms: u64,
     ) -> Result<Value, String> {
+        let scope = scope.into();
         let re = if use_regex {
             Some(Regex::new(pattern).map_err(|e| format!("正则表达式无效：{e}"))?)
         } else {
@@ -982,7 +1143,7 @@ impl SessionStore {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 120_000));
 
         let row_matches = |r: &Row, min_id: u64| -> bool {
-            if r.id <= min_id || is_own_tx(r, source) {
+            if r.id <= min_id || is_own_tx(r, scope.source) {
                 return false;
             }
             if let Some(ep) = epoch {
@@ -990,10 +1151,8 @@ impl SessionStore {
                     return false;
                 }
             }
-            if let Some(src) = source {
-                if !src.eq_ignore_ascii_case("ALL") && !r.source.eq_ignore_ascii_case(src) {
-                    return false;
-                }
+            if !scope.matches(r) {
+                return false;
             }
             match &re {
                 Some(rx) => rx.is_match(&r.text),
@@ -1083,16 +1242,17 @@ impl SessionStore {
         }
     }
 
-    pub fn expect_logs(
+    pub fn expect_logs<'a>(
         &self,
         patterns: &[String],
         fail_patterns: &[String],
         after: u64,
         use_regex: bool,
-        source: Option<&str>,
+        scope: impl Into<Scope<'a>>,
         epoch: Option<u64>,
         timeout_ms: u64,
     ) -> Result<Value, String> {
+        let scope = scope.into();
         enum CompiledPat {
             Literal(String),
             Rx(Regex),
@@ -1128,7 +1288,7 @@ impl SessionStore {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 120_000));
 
         let scope_ok = |r: &Row, min_id: u64| -> bool {
-            if r.id <= min_id || is_own_tx(r, source) {
+            if r.id <= min_id || is_own_tx(r, scope.source) {
                 return false;
             }
             if let Some(ep) = epoch {
@@ -1136,10 +1296,8 @@ impl SessionStore {
                     return false;
                 }
             }
-            if let Some(src) = source {
-                if !src.eq_ignore_ascii_case("ALL") && !r.source.eq_ignore_ascii_case(src) {
-                    return false;
-                }
+            if !scope.matches(r) {
+                return false;
             }
             true
         };
@@ -1308,15 +1466,15 @@ impl SessionStore {
         }
     }
 
-    pub fn collect_rows_for_analysis(
+    pub fn collect_rows_for_analysis<'a>(
         &self,
         epoch: Option<u64>,
-        source: Option<&str>,
+        scope: impl Into<Scope<'a>>,
         max_rows: usize,
     ) -> Vec<Row> {
+        let scope = scope.into();
         let matches = |r: &Row| {
-            epoch.is_none_or(|ep| r.epoch == ep)
-                && source.is_none_or(|s| s.eq_ignore_ascii_case("ALL") || r.source.eq_ignore_ascii_case(s))
+            epoch.is_none_or(|ep| r.epoch == ep) && scope.matches(r)
         };
         let (path, first_mem, mut rows) = {
             let st = self.inner.lock().unwrap();
@@ -1346,8 +1504,8 @@ impl SessionStore {
         rows.into()
     }
 
-    pub fn summarize_logs(&self, epoch: Option<u64>, source: Option<&str>, max_rows: usize) -> Value {
-        let rows = self.collect_rows_for_analysis(epoch, source, max_rows.clamp(10, 10_000));
+    pub fn summarize_logs<'a>(&self, epoch: Option<u64>, scope: impl Into<Scope<'a>>, max_rows: usize) -> Value {
+        let rows = self.collect_rows_for_analysis(epoch, scope, max_rows.clamp(10, 10_000));
         struct TplAgg {
             source: String,
             count: usize,
@@ -1425,9 +1583,10 @@ impl SessionStore {
         })
     }
 
-    pub fn compare_epochs(&self, epoch_a: u64, epoch_b: u64, source: Option<&str>) -> Value {
-        let rows_a = self.collect_rows_for_analysis(Some(epoch_a), source, 10_000);
-        let rows_b = self.collect_rows_for_analysis(Some(epoch_b), source, 10_000);
+    pub fn compare_epochs<'a>(&self, epoch_a: u64, epoch_b: u64, scope: impl Into<Scope<'a>>) -> Value {
+        let scope = scope.into();
+        let rows_a = self.collect_rows_for_analysis(Some(epoch_a), scope, 10_000);
+        let rows_b = self.collect_rows_for_analysis(Some(epoch_b), scope, 10_000);
 
         let group = |rows: &[Row]| -> BTreeMap<(String, String), (usize, String)> {
             let mut m = BTreeMap::new();
@@ -1560,6 +1719,21 @@ pub struct FlashRequest {
     /// 省略时采用设置中的“自动解除 / 自动加读保护”。
     pub unlock_protection: Option<bool>,
     pub lock_after: Option<bool>,
+    /// 仅 ESP32：只写应用分区，不动引导程序、分区表和资源分区。
+    pub app_only: bool,
+    pub uart_port: Option<String>,
+    pub flash_baud: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct DeviceRequest {
+    /// list / add / switch / rename / remove
+    pub action: String,
+    pub name: String,
+    pub new_name: Option<String>,
+    /// 第一次添加设备时，现有设置归入的设备名。
+    pub current_name: Option<String>,
 }
 
 /// 某个工程/目标自己的产物，绝不混入其他工程的文件。
@@ -1712,6 +1886,15 @@ fn encode_variable(kind: Option<&str>, value: &str, sym_size: u64) -> Result<(Ve
 
 type CachedSym = (PathBuf, Option<SystemTime>, ElfSymbolizer);
 
+/// 该设备的当前工程是否为 ESP-IDF 工程（自定义编译命令除外）。
+fn uses_esp_idf(cfg: &AppConfig) -> bool {
+    cfg.toolchain.as_deref() != Some("custom") && cfg.project_path.as_deref().is_some_and(espidf::is_project)
+}
+
+fn is_esp32(cfg: &AppConfig) -> bool {
+    cfg.device.as_deref().and_then(espidf::idf_target_name).is_some() || uses_esp_idf(cfg)
+}
+
 pub struct Daemon {
     pub store: Arc<SessionStore>,
     pub config_path: PathBuf,
@@ -1835,12 +2018,14 @@ impl Daemon {
         update(&mut next);
         let clean = next.normalized();
         let path = save_config(&clean, Some(&self.config_path))?;
-        let rtt_raw = clean.rtt_framing == "raw";
-        let uart_raw = clean.uart_framing == "raw";
+        *cfg = clean.clone();
+        drop(cfg);
+        // 链路可能属于另一个设备，分帧方式以它自己的设置为准。
+        let rtt_raw = self.link_config(Link::Probe).rtt_framing == "raw";
+        let uart_raw = self.link_config(Link::Uart).uart_framing == "raw";
         self.rtt_raw_framing.store(rtt_raw, Ordering::Relaxed);
         self.telnet.set_raw_mode(rtt_raw);
         self.uart.set_raw_mode(uart_raw);
-        *cfg = clean.clone();
         Ok((path, clean))
     }
 
@@ -1849,11 +2034,30 @@ impl Daemon {
         if let Some(p) = cfg.boot_banner_regex.as_deref() {
             Regex::new(p.trim()).map_err(|e| format!("启动横幅正则无效：{e}"))?;
         }
+        {
+            let current = self.config.lock().unwrap();
+            let wanted = cfg.active_device.as_deref();
+            let same = match (wanted, current.active_device.as_deref()) {
+                (Some(a), Some(b)) => same_name(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            if !same {
+                // 界面还停在旧设备上（例如 AI 刚切换过），此时保存会把两个设备的设置混在一起。
+                return Err(format!(
+                    "当前设备已切换为「{}」，界面内容尚未更新，请稍后重试",
+                    current.active_device.as_deref().unwrap_or("未命名")
+                ));
+            }
+        }
         let (path, clean) = self
             .save_settings(|current| {
                 let last_build = current.last_build.take();
+                let devices = std::mem::take(&mut current.devices);
+                let active = current.active_device.take();
                 *current = cfg;
                 current.last_build = last_build;
+                current.devices = devices;
+                current.active_device = active;
             })
             .map_err(|e| format!("保存配置失败：{e}"))?;
         self.store.set_boot_banner(clean.boot_banner_regex.as_deref())?;
@@ -1882,11 +2086,282 @@ impl Daemon {
 
     fn remember_connection_config(&self, mut cfg: AppConfig) {
         let mut current = self.config.lock().unwrap();
+        let device = cfg.active_device.clone();
+        let saved = current.view(device.as_deref());
         // 连接请求里的 RTT 地址只对本次有效：重新编译后它就会过期。手填地址由保存配置写入。
-        cfg.rtt_address = current.rtt_address.clone();
-        cfg.last_build = current.last_build.clone();
-        let _ = save_config(&cfg, Some(&self.config_path));
-        *current = cfg;
+        cfg.rtt_address = saved.rtt_address;
+        cfg.last_build = saved.last_build;
+        // 连接要等几秒，期间用户可能已切到别的设备。
+        current.store_for(device.as_deref(), &cfg);
+        let _ = save_config(&current, Some(&self.config_path));
+    }
+
+    /// 某条链路所属设备的设置。链路空闲时为当前设备的设置。
+    fn link_config(&self, link: Link) -> AppConfig {
+        let owner = self.store.link_device(link);
+        self.config.lock().unwrap().view(owner.as_deref())
+    }
+
+    fn held_by_other(&self, link: Link, cfg: &AppConfig) -> Option<String> {
+        self.store
+            .link_device(link)
+            .filter(|owner| !cfg.is_active(owner))
+    }
+
+    /// 让链路归 `cfg` 所属的设备使用。原来属于别的设备时先断开，避免两者的日志混在一起。
+    fn claim_link(&self, link: Link, cfg: &AppConfig) {
+        if let Some(other) = self.held_by_other(link, cfg) {
+            self.release_link(link);
+            if let Some(name) = &cfg.active_device {
+                self.store.push(
+                    "SYS".into(),
+                    None,
+                    None,
+                    format!("{}已从「{other}」切换到「{name}」", link.label()),
+                    false,
+                );
+            }
+        }
+        self.store.set_link_device(link, cfg.active_device.clone());
+    }
+
+    fn release_link(&self, link: Link) {
+        match link {
+            Link::Probe => {
+                let _ = self.jlink.disconnect();
+                let _ = self.probe_rs.disconnect();
+                self.telnet.stop();
+            }
+            Link::Uart => self.uart.stop(),
+        }
+        // 断开前收到的最后几行还在分帧器里，等它们按原设备入库。
+        if self.store.link_device(link).is_some() {
+            thread::sleep(Duration::from_millis(IDLE_FLUSH_MS + 60));
+            self.store.set_link_device(link, None);
+        }
+    }
+
+    pub fn devices_json(&self) -> Value {
+        let cfg = self.config.lock().unwrap().clone();
+        let (probe, uart) = (self.store.link_device(Link::Probe), self.store.link_device(Link::Uart));
+        let holds = |owner: &Option<String>, name: &str| owner.as_deref().is_some_and(|o| same_name(o, name));
+        let list: Vec<Value> = cfg
+            .devices
+            .iter()
+            .map(|d| {
+                let v = cfg.view(Some(&d.name));
+                json!({
+                    "name": d.name,
+                    "active": cfg.is_active(&d.name),
+                    "device": v.device,
+                    "project_path": v.project_path,
+                    "uart_port": v.uart_port,
+                    "family": capability::family(v.device.as_deref(), uses_esp_idf(&v)),
+                    "esp_idf": uses_esp_idf(&v),
+                    "holds_probe": holds(&probe, &d.name),
+                    "holds_uart": holds(&uart, &d.name),
+                })
+            })
+            .collect();
+        json!(list)
+    }
+
+    pub fn manage_devices(&self, req: DeviceRequest) -> Result<Value, String> {
+        let action = req.action.trim().to_ascii_lowercase();
+        if !matches!(action.as_str(), "" | "list") {
+            // 编译和烧录会把结果写进当前设备，进行中不能切走。
+            let _lock = self.lock_job()?;
+            let need_new = || req.new_name.clone().ok_or_else(|| "缺少 new_name".to_owned());
+            let mut next = self.config.lock().unwrap().clone();
+            match action.as_str() {
+                "add" => next.add_device(&req.name, req.current_name.as_deref())?,
+                "switch" => next.switch_device(&req.name)?,
+                "rename" => {
+                    let new = next.rename_device(&req.name, &need_new()?)?;
+                    for link in [Link::Probe, Link::Uart] {
+                        if self.store.link_device(link).is_some_and(|d| same_name(&d, &req.name)) {
+                            self.store.set_link_device(link, Some(new.clone()));
+                        }
+                    }
+                }
+                "remove" => {
+                    next.remove_device(&req.name)?;
+                    for link in [Link::Probe, Link::Uart] {
+                        if self.store.link_device(link).is_some_and(|d| same_name(&d, &req.name)) {
+                            self.release_link(link);
+                        }
+                    }
+                }
+                other => return Err(format!("不支持的操作 `{other}`（list / add / switch / rename / remove）")),
+            }
+            // 第一次启用多设备：已经建立的连接属于原来那套设置。
+            if action == "add" && next.devices.len() == 2 {
+                let original = next.devices[0].name.clone();
+                if self.active_probe_status().connected || self.telnet.status().active {
+                    self.store.set_link_device(Link::Probe, Some(original.clone()));
+                }
+                if self.uart.status().active {
+                    self.store.set_link_device(Link::Uart, Some(original));
+                }
+            }
+            self.save_settings(|cfg| *cfg = next).map_err(|e| format!("保存配置失败：{e}"))?;
+        }
+        Ok(json!({
+            "ok": true,
+            "active_device": self.config.lock().unwrap().active_device.clone(),
+            "devices": self.devices_json(),
+        }))
+    }
+
+    /// ESP32 没有占用探针时，复位走串口的 RTS 线。
+    fn resets_over_uart(&self, name: &str) -> bool {
+        is_esp32(&self.config.lock().unwrap().view(Some(name)))
+            && !self.store.link_device(Link::Probe).is_some_and(|o| same_name(&o, name))
+    }
+
+    /// 请求里带 `device_name` 时：编译、烧录、连接先切换到该设备；
+    /// 直接操作硬件的请求则核对链路确实属于它，防止误操作另一块芯片。
+    fn route_to_device(&self, path: &str, body: &[u8]) -> Result<(), String> {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let Some(name) = v["device_name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        {
+            let mut probe = self.config.lock().unwrap().clone();
+            probe.switch_device(name)?;
+        }
+        let link = match path {
+            "/api/connect" | "/api/jlink/connect" | "/api/uart/connect" | "/api/build" | "/api/flash"
+            | "/api/project/inspect" | "/api/framing" => {
+                if !self.config.lock().unwrap().is_active(name) {
+                    self.manage_devices(DeviceRequest {
+                        action: "switch".into(),
+                        name: name.to_owned(),
+                        ..Default::default()
+                    })?;
+                }
+                return Ok(());
+            }
+            "/api/send" if matches!(v["target"].as_str(), Some("uart" | "com")) => Link::Uart,
+            "/api/uart/lines" => Link::Uart,
+            "/api/target/reset" if v["mode"].as_str() == Some("uart_rts") || self.resets_over_uart(name) => Link::Uart,
+            "/api/send" | "/api/swo" | "/api/symbols" => Link::Probe,
+            p if ["/api/target/", "/api/mem/", "/api/var/", "/api/svd/", "/api/debug/"]
+                .iter()
+                .any(|x| p.starts_with(x)) =>
+            {
+                Link::Probe
+            }
+            _ => return Ok(()),
+        };
+        match self.store.link_device(link) {
+            Some(owner) if same_name(&owner, name) => Ok(()),
+            Some(owner) => Err(format!(
+                "{}当前连接的是「{owner}」，不是「{name}」。请先连接「{name}」再操作",
+                link.label()
+            )),
+            None => Err(format!("「{name}」还没有连接{}", link.label())),
+        }
+    }
+
+    /// 一颗芯片的现场信息。`deep` 时额外查找 ELF、SVD 和 probe-rs 目标库，较慢，只用于生成清单。
+    /// `name` 是 `cfg` 所属的设备；单设备时为 None。
+    fn with_facts<T>(
+        &self,
+        name: Option<&str>,
+        cfg: &AppConfig,
+        deep: bool,
+        f: impl FnOnce(&capability::Facts<'_>) -> T,
+    ) -> T {
+        let holds = |link: Link| match (self.store.link_device(link), name) {
+            (Some(owner), Some(name)) => same_name(&owner, name),
+            (None, Some(_)) => false,
+            _ => true,
+        };
+        let probe_connected = self.active_probe_status().connected && holds(Link::Probe);
+        let esp = is_esp32(cfg);
+        let backend = if probe_connected {
+            self.active_backend.lock().unwrap().clone()
+        } else if matches!(cfg.probe_backend.as_str(), "jlink_dll" | "probe_rs") {
+            cfg.probe_backend.clone()
+        } else if deep && !esp && !list_usb_probes().is_empty() {
+            self.select_effective_backend(Some(&cfg.probe_backend), cfg.probe_serial.as_deref(), None).to_owned()
+        } else {
+            String::new()
+        };
+        let device = cfg.device.as_deref().filter(|d| !d.trim().is_empty());
+        let deep_probe = deep && !esp;
+        f(&capability::Facts {
+            device,
+            backend: &backend,
+            esp_idf: uses_esp_idf(cfg),
+            probe_connected,
+            uart_connected: self.uart.status().active && holds(Link::Uart),
+            uart_port: cfg.uart_port.as_deref().filter(|p| !p.trim().is_empty()),
+            has_elf: deep && self.resolve_active_elf_path(cfg).is_some_and(|p| p.is_file()),
+            has_svd: (deep_probe && device.is_some()).then(|| {
+                svd::discover_svd_file(
+                    cfg.svd_path.as_deref(),
+                    None,
+                    cfg.uv4_path.as_deref(),
+                    cfg.jlink_dir.as_deref(),
+                    device,
+                )
+                .is_some()
+            }),
+            probe_rs_target: device.filter(|_| deep_probe).and_then(probe::has_builtin_target),
+            no_auto_halt: cfg.no_auto_halt,
+            multi_device: cfg.devices.len() > 1,
+        })
+    }
+
+    /// 各设备能用什么、不能用什么，以及达到常见目的的推荐做法。
+    pub fn capabilities(&self, name: Option<&str>) -> Result<Value, String> {
+        let cfg = self.config.lock().unwrap().clone();
+        let describe = |v: &AppConfig, name: Option<&str>| {
+            let mut out = self.with_facts(name, v, true, capability::summary);
+            if let Some(n) = name {
+                out["name"] = json!(n);
+                out["active"] = json!(cfg.is_active(n));
+            }
+            out
+        };
+        let name = name.map(str::trim).filter(|s| !s.is_empty());
+        if cfg.devices.is_empty() {
+            if let Some(n) = name {
+                return Err(format!("没有名为「{n}」的设备：还没有启用多设备，请省略 device_name"));
+            }
+            return Ok(json!({ "devices": [describe(&cfg, None)] }));
+        }
+        if let Some(n) = name {
+            cfg.clone().switch_device(n)?;
+        }
+        let list: Vec<Value> = cfg
+            .devices
+            .iter()
+            .filter(|d| name.is_none_or(|n| same_name(&d.name, n)))
+            .map(|d| describe(&cfg.view(Some(&d.name)), Some(&d.name)))
+            .collect();
+        Ok(json!({ "devices": list }))
+    }
+
+    /// 芯片本身做不到的操作在这里拦下，并告诉调用者改用什么办法。
+    fn refuse_unsupported(&self, path: &str, body: &[u8]) -> Option<String> {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let (name, cfg) = {
+            let cfg = self.config.lock().unwrap();
+            let named = v["device_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            let target = named.or_else(|| self.store.link_device(Link::Probe)).or_else(|| cfg.active_device.clone());
+            let view = cfg.view(target.as_deref());
+            (target, view)
+        };
+        self.with_facts(name.as_deref(), &cfg, false, |f| {
+            // 已经连上的调试器说明这条路走得通，不拦。
+            if f.probe_connected && is_esp32(&cfg) {
+                return None;
+            }
+            capability::refuse(f, path, v["mode"].as_str())
+        })
     }
 
     pub fn set_framing(
@@ -1947,13 +2422,8 @@ impl Daemon {
     /// 通过串口 RTS 拉低复位脚。芯片启动日志会立刻到来，因此先切分 Epoch 再动作。
     pub fn uart_rts_reset(&self, ms: u64) -> Result<(), String> {
         if self.uart.status().active {
-            self.store.push(
-                "SYS".into(),
-                None,
-                None,
-                "=== TARGET RESET (UART RTS) ===".into(),
-                true,
-            );
+            self.store
+                .push_link_event(Link::Uart, "=== TARGET RESET (UART RTS) ===".into(), true);
         }
         self.uart.pulse_reset(ms)
     }
@@ -2052,6 +2522,20 @@ impl Daemon {
         let _ = self.jlink.disconnect();
         let _ = self.probe_rs.disconnect();
         self.telnet.stop();
+        self.claim_link(Link::Probe, cfg);
+        let res = self.open_probe_transport(cfg, rtt_addr, wants_telnet);
+        if res.is_err() {
+            self.store.set_link_device(Link::Probe, None);
+        }
+        res
+    }
+
+    fn open_probe_transport(
+        &self,
+        cfg: &AppConfig,
+        rtt_addr: Option<u32>,
+        wants_telnet: bool,
+    ) -> Result<(), String> {
         self.rtt_raw_framing
             .store(cfg.rtt_framing == "raw", Ordering::Relaxed);
 
@@ -2099,14 +2583,17 @@ impl Daemon {
 
     fn activate_uart_transport(&self, port: String, cfg: &AppConfig) -> Result<(), String> {
         self.uart.stop();
+        self.claim_link(Link::Uart, cfg);
+        // ESP32 的 DTR/RTS 接在 GPIO0/EN 上：DTR 有效时复位会进入下载模式而不运行程序。
+        let esp = is_esp32(cfg);
         self.uart.start(UartConfig {
             port,
             baud: cfg.uart_baud,
             data_bits: cfg.uart_data_bits,
             parity: cfg.uart_parity.clone(),
             stop_bits: cfg.uart_stop_bits,
-            dtr: cfg.uart_dtr,
-            rts: cfg.uart_rts,
+            dtr: cfg.uart_dtr && !esp,
+            rts: cfg.uart_rts && !esp,
             flow_control: cfg.uart_flow_control.clone(),
             raw_mode: cfg.uart_framing == "raw",
         })
@@ -2127,22 +2614,27 @@ impl Daemon {
         };
         self.stop_demo();
         self.store.mark_action();
-        self.activate_probe_transport(&cfg, rtt_addr)?;
+        self.activate_probe_transport(&cfg, rtt_addr).map_err(|e| {
+            if is_esp32(&cfg) {
+                format!("{e}\nProbeDock 不支持用调试器连接 ESP32：请打开串口查看日志，编译和烧录也只需要串口")
+            } else {
+                e
+            }
+        })?;
         self.remember_connection_config(cfg);
         self.store.set_label("硬件采集");
         Ok(self.status_json_with_refresh(false))
     }
 
     pub fn disconnect_jlink(&self) -> Value {
-        let _ = self.jlink.disconnect();
-        let _ = self.probe_rs.disconnect();
-        self.telnet.stop();
+        self.release_link(Link::Probe);
         self.status_json_with_refresh(false)
     }
 
     pub fn connect_uart(&self, req: ConnectRequest) -> Result<Value, String> {
         let mut cfg = self.apply_connect_request(req);
-        if cfg.uart_port.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        // 多设备时不猜串口：猜错会抢走另一个设备的日志。
+        if cfg.devices.is_empty() && cfg.uart_port.as_deref().is_none_or(|s| s.trim().is_empty()) {
             let ports = list_serial_ports();
             if let Some(first_usb) = ports
                 .iter()
@@ -2156,7 +2648,7 @@ impl Daemon {
             .uart_port
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "未检测到可用串口，请在左侧手动输入或选择 COM 口".to_owned())?;
+            .ok_or_else(|| "没有可用串口，请先为这个设备选择 COM 口".to_owned())?;
         let port = validate_com_name(port_raw)?;
         self.stop_demo();
         self.store.mark_action();
@@ -2168,15 +2660,17 @@ impl Daemon {
     }
 
     pub fn disconnect_uart(&self) -> Value {
-        self.uart.stop();
+        self.release_link(Link::Uart);
         self.status_json_with_refresh(false)
     }
 
     pub fn connect(&self, req: ConnectRequest) -> Result<Value, String> {
         let cfg = self.apply_connect_request(req);
 
+        // ESP-IDF 设备用串口看日志；一键连接不能顺手把探针从 STM32 上抢走。
         let wants_direct_rtt = cfg.rtt_mode.eq_ignore_ascii_case("direct")
-            && cfg.device.as_deref().is_some_and(|s| !s.trim().is_empty());
+            && cfg.device.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && !is_esp32(&cfg);
         let wants_telnet = cfg.rtt_mode.eq_ignore_ascii_case("telnet") && cfg.rtt_telnet_port > 0;
         let wants_uart = cfg.uart_port.as_deref().is_some_and(|s| !s.trim().is_empty());
 
@@ -2210,10 +2704,8 @@ impl Daemon {
                 Ok(()) => ok_count += 1,
                 Err(e) => errs.push(format!("J-Link/RTT: {e}")),
             }
-        } else {
-            let _ = self.jlink.disconnect();
-            let _ = self.probe_rs.disconnect();
-            self.telnet.stop();
+        } else if self.held_by_other(Link::Probe, &cfg).is_none() {
+            self.release_link(Link::Probe);
         }
 
         if let Some(port) = validated_uart_port {
@@ -2221,8 +2713,8 @@ impl Daemon {
                 Ok(()) => ok_count += 1,
                 Err(e) => errs.push(format!("串口: {e}")),
             }
-        } else {
-            self.uart.stop();
+        } else if self.held_by_other(Link::Uart, &cfg).is_none() {
+            self.release_link(Link::Uart);
         }
 
         self.remember_connection_config(cfg);
@@ -2248,10 +2740,8 @@ impl Daemon {
 
     pub fn disconnect_all(&self) {
         self.stop_demo();
-        let _ = self.jlink.disconnect();
-        let _ = self.probe_rs.disconnect();
-        self.telnet.stop();
-        self.uart.stop();
+        self.release_link(Link::Probe);
+        self.release_link(Link::Uart);
     }
 
     pub fn set_uart_lines(&self, dtr: Option<bool>, rts: Option<bool>) -> Result<Value, String> {
@@ -2260,12 +2750,14 @@ impl Daemon {
         let next_rts = rts.unwrap_or(cur.rts);
         self.uart.set_control_lines(next_dtr, next_rts)?;
         {
-            let mut cfg = self.config.lock().unwrap();
+            let owner = self.store.link_device(Link::Uart);
+            let mut current = self.config.lock().unwrap();
+            let mut cfg = current.view(owner.as_deref());
             cfg.uart_dtr = next_dtr;
             cfg.uart_rts = next_rts;
-            let clean = cfg.clone().normalized();
-            let _ = save_config(&clean, Some(&self.config_path));
-            *cfg = clean;
+            let device = cfg.active_device.clone();
+            current.store_for(device.as_deref(), &cfg);
+            let _ = save_config(&current, Some(&self.config_path));
         }
         Ok(json!({ "ok": true, "uart": self.uart.status() }))
     }
@@ -2463,15 +2955,19 @@ impl Daemon {
             .or(cfg.target_name.clone().filter(|_| !project_changed));
         let uv4 = req.uv4_path.or(cfg.uv4_path.clone());
         let custom_cmd = req.custom_build_cmd.or(cfg.custom_build_cmd.clone());
-        let timeout = req.timeout_secs.unwrap_or(120);
+        let toolchain = req
+            .toolchain
+            .clone()
+            .or(cfg.toolchain.clone().filter(|_| !project_changed));
+        let esp = toolchain.as_deref().is_none_or(|t| t != "custom")
+            && proj.as_deref().is_some_and(espidf::is_project);
+        let timeout = req.timeout_secs.unwrap_or(if esp { espidf::BUILD_TIMEOUT_SECS } else { 120 });
 
-        self.store.push(
-            "SYS".into(),
-            None,
-            None,
+        self.store.push_device_event(
+            cfg.active_device.clone(),
             format!(
                 "开始编译工程 [{}]：{}",
-                req.toolchain.as_deref().unwrap_or("auto"),
+                toolchain.as_deref().unwrap_or("auto"),
                 proj.as_deref()
                     .or(custom_cmd.as_deref())
                     .unwrap_or("default")
@@ -2480,14 +2976,15 @@ impl Daemon {
         );
         let result = build_project(MultiBuildRequest {
             project_path: proj.as_deref(),
-            toolchain: req.toolchain.as_deref(),
+            toolchain: toolchain.as_deref(),
             target_name: target.as_deref(),
             rebuild: req.rebuild,
             timeout_secs: timeout,
             custom_uv4_path: uv4.as_deref(),
             custom_build_cmd: custom_cmd.as_deref(),
             custom_firmware_path: cfg.custom_firmware_path.as_deref(),
-            device_hint: cfg.device.as_deref(),
+            device_hint: cfg.device.as_deref().filter(|_| !project_changed),
+            custom_idf_path: cfg.idf_path.as_deref(),
         })
         .inspect_err(|e| {
             // 编译器没能启动也算编译失败，否则随后的烧录会把旧产物当成新固件。
@@ -2499,7 +2996,7 @@ impl Daemon {
                 let _ = save_config(&next, Some(&self.config_path));
             }
             self.store
-                .push("SYS".into(), None, None, format!("编译未能执行：{e}"), false);
+                .push_device_event(cfg.active_device.clone(), format!("编译未能执行：{e}"), false);
         })?;
 
         {
@@ -2564,18 +3061,24 @@ impl Daemon {
                 result.toolchain, result.target_name, result.errors, result.warnings
             )
         };
-        self.store.push("SYS".into(), None, None, summary, false);
+        self.store.push_device_event(cfg.active_device.clone(), summary, false);
         if let Some(note) = result.artifact_note.as_deref() {
-            self.store.push("SYS".into(), None, None, format!("⚠ {note}"), false);
+            self.store
+                .push_device_event(cfg.active_device.clone(), format!("⚠ {note}"), false);
         }
 
         let mut out = serde_json::to_value(&result).map_err(|e| e.to_string())?;
-        if let Some(mut fp) = compute_footprint(
-            result.axf_path.as_deref().map(Path::new),
-            result.map_path.as_deref().map(Path::new),
-            result.flash_limit_bytes,
-            result.ram_limit_bytes,
-        ) {
+        let footprint = if result.toolchain == "esp_idf" {
+            espidf::footprint(Path::new(&result.project_path)).filter(|_| result.success)
+        } else {
+            compute_footprint(
+                result.axf_path.as_deref().map(Path::new),
+                result.map_path.as_deref().map(Path::new),
+                result.flash_limit_bytes,
+                result.ram_limit_bytes,
+            )
+        };
+        if let Some(mut fp) = footprint {
             let mut prev = self.prev_footprint.lock().unwrap();
             let key = format!("{}|{}", result.project_path, result.target_name);
             if let Some((_, old)) = prev.as_ref().filter(|(k, _)| *k == key) {
@@ -2599,11 +3102,21 @@ impl Daemon {
             (Some(_), None) => false,
             (None, _) => true,
         };
-        let project = req.project_path.or(cfg.project_path.clone());
+        let project = req.project_path.clone().or(cfg.project_path.clone());
         let target = req
             .target_name
+            .clone()
             .or(cfg.target_name.clone().filter(|_| same_as_configured));
         let same_target = same_as_configured && target == cfg.target_name;
+
+        let custom_mode = cfg.toolchain.as_deref() == Some("custom");
+        if let Some(p) = project.as_deref().filter(|p| !custom_mode && espidf::is_project(p)) {
+            let fw = req.firmware_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            return self.flash_esp32(&cfg, p, fw, &req);
+        }
+        if req.app_only {
+            return Err("“仅烧录程序”只适用于 ESP-IDF 工程".into());
+        }
 
         let artifacts = self.project_artifacts(&cfg, project.as_deref(), target.as_deref());
         let explicit = req
@@ -2726,6 +3239,7 @@ impl Daemon {
             },
         };
 
+        self.claim_link(Link::Probe, &cfg);
         let before = self.store.epoch();
         self.store.mark_action();
         let res = if backend == "probe_rs" {
@@ -2750,30 +3264,182 @@ impl Daemon {
         self.store.wait_epoch_after(before, EPOCH_SETTLE);
         let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
         if let Some(ref sha) = res.sha256 {
-            let mut guard = self.flash_loop_guard.lock().unwrap();
-            if res.protection.as_ref().is_some_and(|p| p.locked) {
-                // 出厂批量烧录本来就是同一份固件反复写入不同的板子。
-                *guard = (None, 0);
-            } else if guard.0.as_ref() == Some(sha) {
-                guard.1 += 1;
-            } else {
-                *guard = (Some(sha.clone()), 1);
-            }
-            if guard.1 >= 6 {
-                val["loop_warning"] = json!(format!(
-                    "相同固件已连续烧录 {} 次，建议先检查逻辑修改或 Fault 诊断而非继续重刷",
-                    guard.1
-                ));
+            // 出厂批量烧录本来就是同一份固件反复写入不同的板子。
+            let batch = res.protection.as_ref().is_some_and(|p| p.locked);
+            if let Some(warning) = self.repeat_flash_warning(sha, batch) {
+                val["loop_warning"] = json!(warning);
             }
         }
         Ok(val)
     }
 
-    pub fn maybe_annotate_crash_line(&self, source: &str, text: &str) {
-        if source == "SYS" || !is_crash_or_assert_line(text) {
+    fn repeat_flash_warning(&self, sha: &str, batch: bool) -> Option<String> {
+        let mut guard = self.flash_loop_guard.lock().unwrap();
+        if batch {
+            *guard = (None, 0);
+        } else if guard.0.as_deref() == Some(sha) {
+            guard.1 += 1;
+        } else {
+            *guard = (Some(sha.to_owned()), 1);
+        }
+        (guard.1 >= 6).then(|| {
+            format!(
+                "相同固件已连续烧录 {} 次，建议先检查逻辑修改或 Fault 诊断而非继续重刷",
+                guard.1
+            )
+        })
+    }
+
+    /// ESP-IDF 工程：经串口用 esptool 烧录。烧录期间让出串口，完成后接回并复位，
+    /// 这样能看到从头开始的启动日志。
+    fn flash_esp32(
+        &self,
+        cfg: &AppConfig,
+        project: &str,
+        firmware: Option<&str>,
+        req: &FlashRequest,
+    ) -> Result<Value, String> {
+        let started = Instant::now();
+        if req.unlock_protection == Some(true) || req.lock_after == Some(true) {
+            return Err("读保护选项只适用于 STM32 / GD32，ESP32 不支持".into());
+        }
+        let root = match detect_project_kind(Some(project), None, None)? {
+            (build::ProjectKind::EspIdf, root) => root,
+            _ => return Err(format!("不是 ESP-IDF 工程：{project}")),
+        };
+        let dir = root.parent().unwrap_or(Path::new("."));
+        let plan = espidf::flash_plan(dir, req.app_only)?;
+        if let Some(fw) = firmware {
+            let inside = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            if !inside(Path::new(fw)).starts_with(inside(&dir.join("build"))) {
+                return Err(
+                    "ESP-IDF 工程按编译结果整套烧录，不能单独指定其他固件；请清空“独立固件”后重试".into(),
+                );
+            }
+        }
+        if let Some(last) = cfg.last_build.as_ref().filter(|b| {
+            !b.success && same_project(&b.project_path, project, None)
+        }) {
+            let built_ms = fs::metadata(&plan.app)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64);
+            if built_ms <= last.finished_ms {
+                return Err("最近一次编译失败，现有固件是修改前的旧固件，已拒绝烧录。请先修复编译错误".into());
+            }
+        }
+
+        let port = self.esp32_port(cfg, req.uart_port.as_deref())?;
+        let env = espidf::discover(dir, cfg.idf_path.as_deref())?;
+        let baud = req.flash_baud.unwrap_or(cfg.flash_baud).clamp(9600, 4_000_000);
+
+        let uart = self.uart.status();
+        let holds_port = uart.active && uart.port.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&port));
+        // 串口正被另一个设备用在别的 COM 口上时，不去打断它。
+        let busy_elsewhere = uart.active && !holds_port && self.held_by_other(Link::Uart, cfg).is_some();
+        if !busy_elsewhere {
+            self.release_link(Link::Uart);
+        }
+        self.stop_demo();
+        self.store.mark_action();
+        let scope = if req.app_only { "仅程序" } else { "全部分区" };
+        self.store.push_device_event(
+            cfg.active_device.clone(),
+            format!("开始烧录 {} · {port} · {scope} · {} 字节", plan.chip, plan.total_bytes()),
+            false,
+        );
+        let flashed = espidf::flash(&plan, &env, &port, baud);
+
+        progress::update("复位运行", None);
+        let name = plan.app.file_name().and_then(|s| s.to_str()).unwrap_or("firmware").to_owned();
+        if flashed.is_ok() {
+            self.store.push_device_event(
+                cfg.active_device.clone(),
+                format!("=== FLASHED {name} ({}) ===", plan.chip),
+                true,
+            );
+        }
+        // 无论成败都把串口接回来，否则用户会以为设备没有日志了。
+        let mut note = None;
+        let mut reopened = false;
+        if busy_elsewhere {
+            note = Some("串口正由其他设备使用，烧录后没有打开这个设备的日志".to_owned());
+        } else if flashed.is_ok() || holds_port {
+            let _ = self.activate_uart_transport(port.clone(), cfg);
+            // 芯片自带的 USB 口复位后会重新枚举，需要等几秒。
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !self.uart.status().connected && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+            reopened = self.uart.status().connected;
+            if !reopened {
+                note = Some(format!("{port} 暂时没有重新出现，恢复后会自动接回日志"));
+            } else if flashed.is_ok() {
+                let _ = self.uart.pulse_reset(100);
+            }
+        }
+        flashed.inspect_err(|e| {
+            self.store.push_device_event(cfg.active_device.clone(), format!("⚠ {e}"), false);
+        })?;
+        if let Some(n) = &note {
+            self.store.push_device_event(cfg.active_device.clone(), format!("⚠ {n}"), false);
+        }
+
+        let sha = jlink::compute_file_sha256(&plan.app).ok();
+        let mut val = json!({
+            "firmware_path": plan.app.display().to_string(),
+            "elf_path": plan.elf.as_ref().map(|p| p.display().to_string()),
+            "rtt_address": null,
+            "bytes_written": plan.total_bytes(),
+            "skipped_identical": false,
+            "sha256": sha,
+            "rtt_attached": false,
+            "up_channels": [],
+            "down_channels": [],
+            "duration_ms": started.elapsed().as_millis() as u64,
+            "protection": null,
+            "tool": "esptool",
+            "chip": plan.chip,
+            "port": port,
+            "app_only": req.app_only,
+            "files": plan.files,
+            "uart_reopened": reopened,
+            "note": note,
+        });
+        if let Some(warning) = sha.and_then(|s| self.repeat_flash_warning(&s, false)) {
+            val["loop_warning"] = json!(warning);
+        }
+        Ok(val)
+    }
+
+    fn esp32_port(&self, cfg: &AppConfig, requested: Option<&str>) -> Result<String, String> {
+        let given = requested
+            .or(cfg.uart_port.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = given {
+            return validate_com_name(p);
+        }
+        // 303A 是乐鑫的 USB 厂商号：S3 / C3 等芯片自带的 USB 口。只有唯一一个时才自动选用。
+        let native: Vec<String> = list_serial_ports()
+            .into_iter()
+            .filter(|p| p.hardware_id.as_deref().is_some_and(|h| h.to_ascii_uppercase().contains("VID_303A")))
+            .map(|p| p.port)
+            .collect();
+        match native.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => Err("请先选择 ESP32 所在的 COM 串口".into()),
+            many => Err(format!("检测到多个 ESP32（{}），请选择要烧录的串口", many.join(" / "))),
+        }
+    }
+
+    pub fn maybe_annotate_crash_line(&self, row: &Row) {
+        let text = row.text.as_str();
+        if row.source == "SYS" || !is_crash_or_assert_line(text) {
             return;
         }
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.config.lock().unwrap().view(row.device.as_deref());
         let Some(path) = self.resolve_active_elf_path(&cfg) else {
             return;
         };
@@ -2808,11 +3474,11 @@ impl Daemon {
             })
             .collect();
         self.store
-            .push_internal_alert(format!("SYM: {}", desc.join(" | ")));
+            .push_device_alert(row.device.clone(), format!("SYM: {}", desc.join(" | ")));
     }
 
     pub fn resolve_svd(&self, svd_override: Option<&str>) -> Result<Arc<SvdIndex>, String> {
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.link_config(Link::Probe);
         let mut svd_hint: Option<String> = None;
         if let Some(proj) = cfg.project_path.as_deref() {
             if let Ok(info) = inspect_uvprojx(Path::new(proj)) {
@@ -2953,7 +3619,7 @@ impl Daemon {
         if trimmed.starts_with("0x") || trimmed.starts_with("0X") || trimmed.chars().all(|c| c.is_ascii_digit()) {
             return parse_hex_addr(trimmed);
         }
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.link_config(Link::Probe);
         let elf = elf_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2996,7 +3662,7 @@ impl Daemon {
     }
 
     pub fn read_variable(&self, name: &str, kind_hint: Option<&str>, size_override: Option<usize>) -> Result<Value, String> {
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.link_config(Link::Probe);
         let elf = self
             .resolve_active_elf_path(&cfg)
             .ok_or_else(|| "需要可用的 .axf/.elf 符号表才能按变量名读取".to_owned())?;
@@ -3035,7 +3701,7 @@ impl Daemon {
     }
 
     pub fn write_variable(&self, name: &str, kind: Option<&str>, value_str: &str) -> Result<Value, String> {
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.link_config(Link::Probe);
         let elf = self
             .resolve_active_elf_path(&cfg)
             .ok_or_else(|| "需要可用的 .axf/.elf 符号表才能按变量名写入".to_owned())?;
@@ -3067,14 +3733,14 @@ impl Daemon {
             &fail_patterns,
             after,
             req.regex,
-            req.source.as_deref(),
+            Scope { source: req.source.as_deref(), device: req.log_device.as_deref() },
             req.epoch,
             req.timeout_ms.unwrap_or(10_000),
         )?;
 
         res["after"] = json!(after);
 
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.link_config(Link::Probe);
         let timed_out = res["timed_out"].as_bool() == Some(true);
         if timed_out && cfg.no_auto_halt {
             res["diagnosis_skipped"] = json!(NO_AUTO_HALT_NOTE);
@@ -3105,7 +3771,7 @@ impl Daemon {
 
     /// 诊断需要短暂暂停 CPU；`diagnose = false` 或实时目标保护开启时只读状态与日志。
     pub fn snapshot(&self, log_tail: usize, diagnose: bool) -> Value {
-        let protected = self.config.lock().unwrap().no_auto_halt;
+        let protected = self.link_config(Link::Probe).no_auto_halt;
         let status = self.status_json_with_refresh(false);
         let logs = self.store.query_page(&LogQuery {
             tail: Some(log_tail.clamp(10, 200)),
@@ -3136,18 +3802,13 @@ impl Daemon {
             _ => return Err(format!("不支持的电源动作 `{action}`（支持 on / off / cycle）")),
         };
         let custom = self
-            .config
-            .lock()
-            .unwrap()
+            .link_config(Link::Probe)
             .power_cycle_cmd
-            .clone()
             .filter(|s| !s.trim().is_empty());
         // 上电后设备立刻输出启动日志，先切分 Epoch 再动作。
         let announce = |via: &str| {
-            self.store.push(
-                "SYS".into(),
-                None,
-                None,
+            self.store.push_link_event(
+                Link::Probe,
                 format!("=== {via}供电{label} ==="),
                 act != "off",
             );
@@ -3208,7 +3869,7 @@ impl Daemon {
     }
 
     pub fn diagnose(&self, elf_override: Option<&str>) -> Result<Value, String> {
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.link_config(Link::Probe);
         let elf_path = elf_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3318,6 +3979,16 @@ impl Daemon {
             "probes_error": probes_error,
             "environment": env,
             "job": progress::current(),
+            "devices": self.devices_json(),
+            "esp_idf": uses_esp_idf(&cfg),
+            // 界面据此说明当前芯片为什么不能自动加解读保护。
+            "protection_unsupported": cfg
+                .device
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .and_then(|d| protection::check_supported(d).err()),
+            "probe_device": self.store.link_device(Link::Probe),
+            "uart_device": self.store.link_device(Link::Uart),
             "exe_path": std::env::current_exe().ok().map(|p| p.display().to_string()),
         })
     }
@@ -3345,7 +4016,7 @@ fn pump_jlink_events(daemon: Arc<Daemon>, rx: mpsc::Receiver<JLinkEvent>) {
                                 tail,
                                 false,
                             );
-                            daemon.maybe_annotate_crash_line(&row.source, &row.text);
+                            daemon.maybe_annotate_crash_line(&row);
                         }
                     }
                     for line in format_raw_hex_lines(&bytes) {
@@ -3370,12 +4041,12 @@ fn pump_jlink_events(daemon: Arc<Daemon>, rx: mpsc::Receiver<JLinkEvent>) {
                             line,
                             false,
                         );
-                        daemon.maybe_annotate_crash_line(&row.source, &row.text);
+                        daemon.maybe_annotate_crash_line(&row);
                     }
                 }
             }
             Ok(JLinkEvent::Sys { text }) => {
-                daemon.store.push("SYS".into(), None, None, text, false);
+                daemon.store.push_link_event(Link::Probe, text, false);
             }
             Ok(JLinkEvent::Epoch { text }) => {
                 for ((src, ch), (name, framer)) in &mut framers {
@@ -3387,10 +4058,10 @@ fn pump_jlink_events(daemon: Arc<Daemon>, rx: mpsc::Receiver<JLinkEvent>) {
                             tail,
                             false,
                         );
-                        daemon.maybe_annotate_crash_line(&row.source, &row.text);
+                        daemon.maybe_annotate_crash_line(&row);
                     }
                 }
-                daemon.store.push("SYS".into(), None, None, text, true);
+                daemon.store.push_link_event(Link::Probe, text, true);
             }
             Ok(JLinkEvent::CoreReset) => daemon.store.note_core_reset(),
             Ok(JLinkEvent::ChannelsChanged { up, .. }) => {
@@ -3407,7 +4078,7 @@ fn pump_jlink_events(daemon: Arc<Daemon>, rx: mpsc::Receiver<JLinkEvent>) {
                             line,
                             false,
                         );
-                        daemon.maybe_annotate_crash_line(&row.source, &row.text);
+                        daemon.maybe_annotate_crash_line(&row);
                     }
                 }
             }
@@ -3428,10 +4099,11 @@ fn pump_stream_events(daemon: Arc<Daemon>, rx: mpsc::Receiver<StreamEvent>) {
                 let row = daemon
                     .store
                     .push(source, channel, channel_name, text, false);
-                daemon.maybe_annotate_crash_line(&row.source, &row.text);
+                daemon.maybe_annotate_crash_line(&row);
             }
             StreamEvent::Sys { text } => {
-                daemon.store.push("SYS".into(), None, None, text, false);
+                let link = if text.starts_with("UART") { Link::Uart } else { Link::Probe };
+                daemon.store.push_link_event(link, text, false);
             }
         }
     }
@@ -3625,6 +4297,14 @@ fn route_http(
     daemon: &Arc<Daemon>,
 ) -> (&'static str, &'static str, Vec<u8>) {
     let params = parse_query_params(query);
+    if method == "POST" {
+        if let Some(e) = daemon.refuse_unsupported(path, body) {
+            return json_err("400 Bad Request", e);
+        }
+        if let Err(e) = daemon.route_to_device(path, body) {
+            return json_err("400 Bad Request", e);
+        }
+    }
     match (method, path) {
         ("GET", "/") => match find_tracebench_html() {
             Some(bytes) => ("200 OK", "text/html; charset=utf-8", bytes),
@@ -3658,6 +4338,7 @@ fn route_http(
                 tail,
                 epoch,
                 source,
+                device: params.get("device").cloned(),
                 channel,
                 contains,
                 include_raw,
@@ -3666,7 +4347,10 @@ fn route_http(
         }
         ("GET", "/api/logs/summarize") => {
             let epoch = params.get("epoch").and_then(|s| s.parse::<u64>().ok());
-            let source = params.get("source").map(String::as_str);
+            let source = Scope {
+                source: params.get("source").map(String::as_str),
+                device: params.get("device").map(String::as_str),
+            };
             let max_rows = params
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -3680,7 +4364,10 @@ fn route_http(
             let Some(eb) = params.get("epoch_b").and_then(|s| s.parse::<u64>().ok()) else {
                 return json_err("400 Bad Request", "epoch_b 不能为空");
             };
-            let source = params.get("source").map(String::as_str);
+            let source = Scope {
+                source: params.get("source").map(String::as_str),
+                device: params.get("device").map(String::as_str),
+            };
             json_ok(daemon.store.compare_epochs(ea, eb, source))
         }
         ("POST", "/api/expect") => match parse_json_body::<ExpectRequest>(body) {
@@ -3705,7 +4392,10 @@ fn route_http(
                 return json_err("400 Bad Request", "pattern 参数不能为空");
             }
             let use_regex = params.get("regex").is_some_and(|v| v == "1" || v == "true");
-            let source = params.get("source").map(String::as_str);
+            let source = Scope {
+                source: params.get("source").map(String::as_str),
+                device: params.get("device").map(String::as_str),
+            };
             let epoch = params.get("epoch").and_then(|s| s.parse::<u64>().ok());
             let timeout_ms = params
                 .get("timeout_ms")
@@ -3779,6 +4469,18 @@ fn route_http(
         ("POST", "/api/config") => match parse_json_body::<AppConfig>(body) {
             Ok(cfg) => match daemon.replace_settings(cfg) {
                 Ok((path, clean)) => json_ok(json!({ "ok": true, "path": path.display().to_string(), "config": clean })),
+                Err(e) => json_err("400 Bad Request", e),
+            },
+            Err(e) => json_err("400 Bad Request", e),
+        },
+        ("GET", "/api/devices") => json_ok(json!({ "devices": daemon.devices_json() })),
+        ("GET", "/api/capabilities") => match daemon.capabilities(params.get("device").map(String::as_str)) {
+            Ok(v) => json_ok(v),
+            Err(e) => json_err("400 Bad Request", e),
+        },
+        ("POST", "/api/devices") => match parse_json_body::<DeviceRequest>(body) {
+            Ok(req) => match daemon.manage_devices(req) {
+                Ok(v) => json_ok(v),
                 Err(e) => json_err("400 Bad Request", e),
             },
             Err(e) => json_err("400 Bad Request", e),
@@ -3891,7 +4593,9 @@ fn route_http(
         ("POST", "/api/target/reset") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let mode = v["mode"].as_str().unwrap_or("normal");
-            if mode.eq_ignore_ascii_case("uart_rts") {
+            let over_uart = mode.eq_ignore_ascii_case("normal")
+                && v["device_name"].as_str().is_some_and(|n| daemon.resets_over_uart(n));
+            if over_uart || mode.eq_ignore_ascii_case("uart_rts") {
                 let ms = v["ms"].as_u64().unwrap_or(100);
                 match daemon.uart_rts_reset(ms) {
                     Ok(()) => json_ok(json!({ "ok": true, "mode": "uart_rts" })),
@@ -3973,7 +4677,7 @@ fn route_http(
         }
         ("POST", "/api/symbols") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-            let cfg = daemon.config.lock().unwrap().clone();
+            let cfg = daemon.link_config(Link::Probe);
             let elf_path = v["elf_path"]
                 .as_str()
                 .map(str::trim)
@@ -4123,7 +4827,7 @@ fn route_http(
             }
         }
         ("POST", "/api/debug/step") => {
-            let cfg = daemon.config.lock().unwrap().clone();
+            let cfg = daemon.link_config(Link::Probe);
             let elf = daemon.resolve_active_elf_path(&cfg);
             let res = if daemon.use_probe_rs_active() {
                 if let Some(ref ep) = elf {
@@ -4143,7 +4847,7 @@ fn route_http(
         ("POST", "/api/debug/wait_halt") => {
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let timeout_ms = v["timeout_ms"].as_u64().unwrap_or(10_000);
-            let cfg = daemon.config.lock().unwrap().clone();
+            let cfg = daemon.link_config(Link::Probe);
             let elf = daemon.resolve_active_elf_path(&cfg);
             let res = if daemon.use_probe_rs_active() {
                 if let Some(ref ep) = elf {
@@ -4837,6 +5541,148 @@ mod tests {
         assert_eq!(store.meta()["device_reset_count"], 1);
         drop(store);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rows_carry_their_device_and_resets_are_counted_per_device() {
+        let (dir, store) = temp_store("perdev");
+        assert_eq!(rtt(&store, "single device").device, None);
+        store.set_link_device(Link::Probe, Some("STM32".into()));
+        store.set_link_device(Link::Uart, Some("主控 ESP32".into()));
+        let uart = |text: &str| store.push("UART".into(), None, None, text.into(), false);
+
+        assert_eq!(rtt(&store, "adc=1").device.as_deref(), Some("STM32"));
+        assert_eq!(uart("wifi up").device.as_deref(), Some("主控 ESP32"));
+        let tx = store.push_with_direction("SYS".into(), Some("tx".into()), None, Some("UART".into()), "TX".into(), false);
+        assert_eq!(tx.device.as_deref(), Some("主控 ESP32"), "发送记录归属所发往的链路");
+
+        // ESP32 反复重启：提示点名 ESP32，STM32 不受牵连。
+        uart("rst:0x1 (POWERON),boot:0x8 (SPI_FAST_FLASH_BOOT)");
+        uart("rst:0x5 (DSLEEP),boot:0x8 (SPI_FAST_FLASH_BOOT)");
+        assert_eq!(store.meta()["device_reset_count"], 0, "上电和深度睡眠唤醒不算自行重启");
+        uart("rst:0x7 (TG0WDT_SYS_RST),boot:0x8 (SPI_FAST_FLASH_BOOT)");
+        assert_eq!(store.meta()["device_reset_count"], 1, "第一次看门狗重启就要报告");
+        for _ in 0..3 {
+            uart("rst:0x8 (TG1WDT_SYS_RST),boot:0x8 (SPI_FAST_FLASH_BOOT)");
+        }
+        let meta = store.meta();
+        assert_eq!(meta["reset_loop_devices"], json!(["主控 ESP32"]), "{meta}");
+        let page = store.query_page(&LogQuery { limit: 100, source: Some("SYS".into()), ..Default::default() });
+        let alerts: Vec<_> = page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["text"].as_str().unwrap().contains("自行重启"))
+            .collect();
+        assert!(!alerts.is_empty());
+        assert!(alerts.iter().all(|r| r["device"] == "主控 ESP32" && r["text"].as_str().unwrap().contains("「主控 ESP32」")));
+
+        // 复位 STM32 不清除 ESP32 的重启循环状态；复位 ESP32 才清除。
+        store.push_device_event(Some("STM32".into()), "reset".into(), true);
+        assert_eq!(store.meta()["reset_loop_devices"], json!(["主控 ESP32"]));
+        store.push_device_event(Some("主控 ESP32".into()), "reset".into(), true);
+        assert_eq!(store.meta()["reset_loop_devices"], json!([]));
+
+        // 按设备筛选日志与断言。
+        let only = store.query_page(&LogQuery { limit: 100, device: Some("stm32".into()), ..Default::default() });
+        let texts: Vec<_> = only["rows"].as_array().unwrap().iter().map(|r| r["text"].as_str().unwrap()).collect();
+        assert!(texts.contains(&"adc=1") && !texts.contains(&"wifi up"), "{texts:?}");
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn requests_for_a_device_never_touch_another_devices_link() {
+        let (dir, d) = test_daemon("route");
+        let manage = |action: &str, name: &str, current: Option<&str>| {
+            d.manage_devices(DeviceRequest {
+                action: action.into(),
+                name: name.into(),
+                current_name: current.map(Into::into),
+                ..Default::default()
+            })
+        };
+        manage("add", "ESP32", Some("STM32")).unwrap();
+        d.save_settings(|c| c.device = Some("ESP32-S3".into())).unwrap();
+        let body = |v: Value| serde_json::to_vec(&v).unwrap();
+        let route = |path: &str, v: Value| d.route_to_device(path, &body(v));
+
+        // 没带设备名：保持原有行为。带了不存在的名字：直接报错。
+        assert!(route("/api/mem/read", json!({})).is_ok());
+        assert!(route("/api/mem/read", json!({"device_name":"GD32"})).is_err());
+
+        d.store.set_link_device(Link::Probe, Some("STM32".into()));
+        assert!(route("/api/mem/write", json!({"device_name":"stm32"})).is_ok());
+        let err = route("/api/mem/write", json!({"device_name":"ESP32"})).unwrap_err();
+        assert!(err.contains("STM32") && err.contains("ESP32"), "{err}");
+        // ESP32 的普通复位走串口；串口还没连接时不能落到 STM32 的探针上。
+        assert!(route("/api/target/reset", json!({"device_name":"ESP32","mode":"normal"})).unwrap_err().contains("串口"));
+        d.store.set_link_device(Link::Uart, Some("ESP32".into()));
+        assert!(route("/api/target/reset", json!({"device_name":"ESP32","mode":"normal"})).is_ok());
+        assert!(route("/api/send", json!({"device_name":"STM32","target":"uart"})).is_err());
+
+        // 编译、烧录、连接会先切换设备，各自的设置保持不变。
+        route("/api/build", json!({"device_name":"STM32"})).unwrap();
+        assert!(d.config.lock().unwrap().is_active("STM32"));
+        assert_ne!(d.config.lock().unwrap().device.as_deref(), Some("ESP32-S3"));
+        route("/api/flash", json!({"device_name":"ESP32"})).unwrap();
+        assert_eq!(d.config.lock().unwrap().device.as_deref(), Some("ESP32-S3"));
+
+        // 当前是 ESP32，但探针连着 STM32：探针链路仍使用 STM32 的配置。
+        assert_ne!(d.link_config(Link::Probe).device.as_deref(), Some("ESP32-S3"));
+        assert_eq!(d.link_config(Link::Uart).device.as_deref(), Some("ESP32-S3"));
+        assert_eq!(d.held_by_other(Link::Probe, &d.config.lock().unwrap().clone()).as_deref(), Some("STM32"));
+
+        manage("remove", "STM32", None).unwrap();
+        assert_eq!(d.store.link_device(Link::Probe), None);
+        drop(d);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn capabilities_follow_each_devices_chip_and_link() {
+        let (dir, d) = test_daemon("caps");
+        d.save_settings(|c| c.device = Some("STM32H563ZI".into())).unwrap();
+        assert!(d.capabilities(Some("x")).is_err(), "没有启用多设备时不能按名称查");
+        assert_eq!(d.capabilities(None).unwrap()["devices"][0]["family"], "STM32H5");
+        d.manage_devices(DeviceRequest {
+            action: "add".into(),
+            name: "S3".into(),
+            current_name: Some("H563".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        d.save_settings(|c| c.device = Some("ESP32-S3".into())).unwrap();
+        d.store.set_link_device(Link::Uart, Some("S3".into()));
+
+        let all = d.capabilities(None).unwrap();
+        let fam: Vec<_> = all["devices"].as_array().unwrap().iter().map(|x| (x["name"].clone(), x["family"].clone())).collect();
+        assert_eq!(fam, [(json!("H563"), json!("STM32H5")), (json!("S3"), json!("ESP32"))]);
+        assert!(all.to_string().contains("两颗芯片通信联调"));
+        assert_eq!(d.capabilities(Some("h563")).unwrap()["devices"].as_array().unwrap().len(), 1);
+
+        let refuse = |path: &str, v: Value| d.refuse_unsupported(path, &serde_json::to_vec(&v).unwrap());
+        // 当前设备是 S3：直接给出替代办法，而不是“没有连接探针”。
+        assert!(refuse("/api/mem/read", json!({})).unwrap().contains("ESP_LOG"));
+        assert!(refuse("/api/mem/read", json!({"device_name":"H563"})).is_none());
+        // 探针连着 H563 时，不带设备名的请求针对 H563，不应按 S3 拦截。
+        d.store.set_link_device(Link::Probe, Some("H563".into()));
+        assert!(refuse("/api/mem/read", json!({})).is_none());
+        assert!(refuse("/api/debug/step", json!({"device_name":"S3"})).is_some());
+        drop(d);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn esp32_crash_lines_are_recognized() {
+        for line in [
+            "Backtrace: 0x42008b44:0x3fc99a40 0x40375ad5:0x3fc99a60",
+            "PC      : 0x42008b44  PS      : 0x00060530  A0      : 0x8200a1b4",
+            "MEPC    : 0x42007c1a  RA      : 0x42007c0e",
+        ] {
+            assert!(is_crash_or_assert_line(line), "{line}");
+        }
+        assert!(!is_crash_or_assert_line("I (58) app: PC link up at 0x10"));
     }
 
     #[test]

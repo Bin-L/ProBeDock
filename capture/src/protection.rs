@@ -360,6 +360,11 @@ fn gd32_by_revision(raw: u32) -> Option<(&'static str, &'static [&'static str])>
     }
 }
 
+/// 该型号能否自动加锁、解锁；不能时返回原因。
+pub fn check_supported(device: &str) -> Result<(), String> {
+    family(device).map(|_| ())
+}
+
 fn decode_rdp(byte: u32) -> Level {
     match byte & 0xFF {
         0xAA => Level::Level0,
@@ -372,17 +377,21 @@ fn decode_rdp(byte: u32) -> Level {
 #[derive(Clone, Copy, Debug)]
 pub struct Chip(&'static Family);
 
-fn identify(device: &str, t: &mut dyn Target) -> Result<Chip, String> {
+fn family(device: &str) -> Result<&'static Family, String> {
     let name = device.trim().to_ascii_uppercase();
     if let Some((_, why)) =
         UNSUPPORTED.iter().find(|(names, _)| names.iter().any(|n| name.starts_with(n)))
     {
         return Err(format!("{device} 暂不支持自动读保护：{why}"));
     }
-    let fam = FAMILIES
+    FAMILIES
         .iter()
         .find(|f| name.starts_with(f.prefix))
-        .ok_or_else(|| format!("{device} 暂不支持自动读保护（目前支持 {SUPPORTED}）"))?;
+        .ok_or_else(|| format!("{device} 暂不支持自动读保护（目前支持 {SUPPORTED}）"))
+}
+
+fn identify(device: &str, t: &mut dyn Target) -> Result<Chip, String> {
+    let fam = family(device)?;
     let raw = t.read32(fam.idcode)?;
     // 选项位偏移不同的芯片照写会误开硬件看门狗，因此认出别的系列就停。
     if let Some((actual, prefixes)) = gd32_by_revision(raw) {
@@ -800,6 +809,16 @@ pub fn unlocked_report(prepared: &Prepared) -> Option<ProtectionReport> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn watchdog_registers_agree_with_chip_table() {
+        for fam in FAMILIES {
+            let table = crate::chip::lookup(Some(fam.prefix)).freeze_registers();
+            assert!(table.contains(&fam.freeze), "{}: {:x?} 不在 {table:x?}", fam.prefix, fam.freeze);
+        }
+        assert!(check_supported("STM32F407ZG").is_ok());
+        assert!(check_supported("STM32H563ZI").unwrap_err().contains("产品生命周期"));
+    }
 
     /// 按各系列手册行为模拟 Flash 控制器：密钥错误不解锁、上锁时忽略写入、
     /// 选项字节在复位/OBL 后才装载、Level 1 → 0 触发全片擦除。

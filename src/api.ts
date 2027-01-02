@@ -1,3 +1,4 @@
+import type { DeviceAction } from "./devices";
 import type {
   AppConfig,
   BuildResult,
@@ -20,6 +21,12 @@ declare global {
   interface Window {
     __TAURI__?: Desktop;
   }
+}
+
+let requestDevice: string | null = null;
+/** 直接操作硬件的请求都带上当前设备，由后台核对，避免误操作另一颗芯片。 */
+export function setRequestDevice(name: string | null | undefined): void {
+  requestDevice = name || null;
 }
 
 export const isDesktop = (): boolean => Boolean(window.__TAURI__);
@@ -171,6 +178,11 @@ export const api = {
     return httpJson(`/api/sessions/read?${qs.toString()}`);
   },
 
+  async manageDevices(params: DeviceAction): Promise<{ ok: boolean; active_device: string | null }> {
+    if (isDesktop()) return window.__TAURI__!.core.invoke("manage_devices", { params });
+    return httpJson("/api/devices", { method: "POST", body: JSON.stringify(params) });
+  },
+
   async connect(
     params: Record<string, unknown>
   ): Promise<DaemonStatus & { partial_warning?: string }> {
@@ -309,12 +321,13 @@ export const api = {
     uv4_path?: string;
     custom_build_cmd?: string;
     rebuild?: boolean;
+    device_name?: string;
     timeout_secs?: number;
   }): Promise<BuildResult> {
     if (isDesktop()) {
       return window.__TAURI__!.core.invoke("build_firmware", { params });
     }
-    const secs = params.timeout_secs ?? 120;
+    const secs = params.timeout_secs ?? 1800;
     return httpJson(
       "/api/build",
       {
@@ -337,7 +350,7 @@ export const api = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(params),
       },
-      60000
+      660000
     );
   },
 
@@ -349,39 +362,44 @@ export const api = {
       return window.__TAURI__!.core.invoke("target_control", {
         action,
         resetMode: resetMode ?? null,
+        deviceName: requestDevice,
       });
     }
     if (action === "reset") {
       return httpJson("/api/target/reset", {
         method: "POST",
-        body: JSON.stringify({ mode: "normal", reset_mode: resetMode }),
+        body: JSON.stringify({ mode: "normal", reset_mode: resetMode, device_name: requestDevice }),
       });
     }
     if (action === "reset_halt") {
       return httpJson("/api/target/reset", {
         method: "POST",
-        body: JSON.stringify({ mode: "halt", reset_mode: resetMode }),
+        body: JSON.stringify({ mode: "halt", reset_mode: resetMode, device_name: requestDevice }),
       });
     }
     if (action === "uart_rts_reset") {
       return httpJson("/api/target/reset", {
         method: "POST",
-        body: JSON.stringify({ mode: "uart_rts", ms: 100 }),
+        body: JSON.stringify({ mode: "uart_rts", ms: 100, device_name: requestDevice }),
       });
     }
-    return httpJson(`/api/target/${action}`, { method: "POST", body: "{}" });
+    return httpJson(`/api/target/${action}`, {
+      method: "POST",
+      body: JSON.stringify({ device_name: requestDevice }),
+    });
   },
 
   async diagnoseTarget(elfPath?: string): Promise<TargetDiagnosis> {
     if (isDesktop()) {
       return window.__TAURI__!.core.invoke("diagnose_target", {
         elfPath: elfPath || null,
+        deviceName: requestDevice,
       });
     }
     return httpJson("/api/target/diagnose", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ elf_path: elfPath || null }),
+      body: JSON.stringify({ elf_path: elfPath || null, device_name: requestDevice }),
     });
   },
 
@@ -414,6 +432,7 @@ export const api = {
       return window.__TAURI__!.core.invoke("list_peripherals", {
         svdPath: svdPath || null,
         filter: filter || null,
+        deviceName: requestDevice,
       });
     }
     return httpJson(
@@ -421,7 +440,11 @@ export const api = {
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ svd_path: svdPath || null, filter: filter || null }),
+        body: JSON.stringify({
+          svd_path: svdPath || null,
+          filter: filter || null,
+          device_name: requestDevice,
+        }),
       },
       15000
     );
@@ -444,6 +467,7 @@ export const api = {
         peripheral,
         register: register || null,
         svdPath: svdPath || null,
+        deviceName: requestDevice,
       });
     }
     return httpJson(
@@ -455,6 +479,7 @@ export const api = {
           peripheral,
           register: register || null,
           svd_path: svdPath || null,
+          device_name: requestDevice,
         }),
       },
       15000
@@ -473,6 +498,7 @@ export const api = {
         cpuFreqHz,
         swoFreqHz,
         portMask,
+        deviceName: requestDevice,
       });
     }
     return httpJson("/api/swo", {
@@ -483,18 +509,19 @@ export const api = {
         cpu_freq_hz: cpuFreqHz,
         swo_freq_hz: swoFreqHz,
         port_mask: portMask,
+        device_name: requestDevice,
       }),
     });
   },
 
   async targetPower(action: "on" | "off" | "cycle"): Promise<unknown> {
     if (isDesktop()) {
-      return window.__TAURI__!.core.invoke("target_power", { action });
+      return window.__TAURI__!.core.invoke("target_power", { action, deviceName: requestDevice });
     }
     return httpJson("/api/target/power", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, device_name: requestDevice }),
     });
   },
 };

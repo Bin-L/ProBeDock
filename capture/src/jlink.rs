@@ -777,13 +777,8 @@ impl DllApi {
         }
     }
 
-    fn is_stm32f2_f4_f7(device: &str) -> bool {
-        let u = device.trim().to_ascii_uppercase();
-        u.starts_with("STM32F2") || u.starts_with("STM32F4") || u.starts_with("STM32F7")
-    }
-
-    fn freeze_stm32_watchdogs(&self, device_hint: Option<&str>) {
-        freeze_stm32_watchdogs(device_hint, &mut |a| self.read_mem_u32(a), &mut |a, v| {
+    fn freeze_watchdogs(&self, device_hint: Option<&str>) {
+        crate::chip::freeze_watchdogs(device_hint, &mut |a| self.read_mem_u32(a), &mut |a, v| {
             self.write_mem_u32(a, v)
         });
     }
@@ -1172,7 +1167,7 @@ impl DllApi {
                 }
             }
         };
-        self.freeze_stm32_watchdogs(device_hint);
+        self.freeze_watchdogs(device_hint);
         let mut registers = BTreeMap::new();
         let mut by_upper: BTreeMap<String, u32> = BTreeMap::new();
         for (name, val) in &reg_pairs {
@@ -1316,11 +1311,7 @@ pub fn analyze_cortex_m(
         }
     }
 
-    let reset_reason = device_hint
-        .map(str::to_ascii_uppercase)
-        .filter(|d| d.starts_with("STM32F4") || d.starts_with("STM32F2") || d.starts_with("STM32F7"))
-        .and_then(|_| read_u32(read, 0x4002_3874).ok())
-        .and_then(decode_stm32f4_rcc_csr);
+    let reset_reason = crate::chip::read_reset_reason(device_hint, &mut |addr| read_u32(read, addr));
 
     let pc_location = symbolizer.map(|s| s.resolve(pc, false));
     let lr_location = symbolizer.map(|s| s.resolve(lr, true));
@@ -1426,18 +1417,6 @@ fn read_u32(
         .map_err(|_| format!("读取字 0x{addr:08X} 长度不足"))
 }
 
-fn decode_stm32f4_rcc_csr(csr: u32) -> Option<String> {
-    let mut flags = Vec::new();
-    if csr & (1 << 31) != 0 { flags.push("LPWR (低功耗复位)"); }
-    if csr & (1 << 30) != 0 { flags.push("WWDG (窗口看门狗复位)"); }
-    if csr & (1 << 29) != 0 { flags.push("IWDG (独立看门狗复位)"); }
-    if csr & (1 << 28) != 0 { flags.push("SFT (软件复位)"); }
-    if csr & (1 << 27) != 0 { flags.push("POR/PDR (上电/掉电复位)"); }
-    if csr & (1 << 26) != 0 { flags.push("PIN (NRST 引脚复位)"); }
-    if csr & (1 << 25) != 0 { flags.push("BOR (欠压复位)"); }
-    if flags.is_empty() { None } else { Some(flags.join(" + ")) }
-}
-
 pub fn is_cortex_m_cpuid(cpuid: u32) -> bool {
     (cpuid >> 24) == 0x41 && matches!((cpuid >> 4) & 0xFFF, 0xC20..=0xC6F | 0xD20..=0xD2F)
 }
@@ -1448,8 +1427,8 @@ pub const DHCSR_S_RESET_ST: u32 = 1 << 25;
 /// 上位机自己触发的复位在这段时间内会留下同样的标志，需要忽略。
 pub const HOST_RESET_GRACE: Duration = Duration::from_millis(1500);
 
-type ReadWord<'a> = &'a mut dyn FnMut(u32) -> Result<u32, String>;
-type WriteWord<'a> = &'a mut dyn FnMut(u32, u32) -> Result<(), String>;
+pub type ReadWord<'a> = &'a mut dyn FnMut(u32) -> Result<u32, String>;
+pub type WriteWord<'a> = &'a mut dyn FnMut(u32, u32) -> Result<(), String>;
 
 /// 在空闲的 DWT 比较器上设置观察点，J-Link 与 probe-rs 后端共用。
 pub fn dwt_set_watchpoint(
@@ -1491,22 +1470,6 @@ pub fn dwt_set_watchpoint(
         access: norm_access.into(),
         size_bytes,
     })
-}
-
-/// Prevent STM32F2/F4/F7 IWDG/WWDG hardware timers from resetting the MCU while halted in a debugger.
-pub fn freeze_stm32_watchdogs(device_hint: Option<&str>, read: ReadWord<'_>, write: WriteWord<'_>) {
-    if !device_hint.is_some_and(DllApi::is_stm32f2_f4_f7) {
-        return;
-    }
-    const DBGMCU_APB1_FZ: u32 = 0xE004_2008;
-    const DBG_WWDG_STOP: u32 = 1 << 11;
-    const DBG_IWDG_STOP: u32 = 1 << 12;
-    let mask = DBG_WWDG_STOP | DBG_IWDG_STOP;
-    if let Ok(cur) = read(DBGMCU_APB1_FZ) {
-        if (cur & mask) != mask {
-            let _ = write(DBGMCU_APB1_FZ, cur | mask);
-        }
-    }
 }
 
 pub fn dwt_clear_watchpoint(write: WriteWord<'_>, slot: u32) -> Result<(), String> {
@@ -2408,7 +2371,7 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                     Some(api) if api.is_target_connected() => {
                         let rc = unsafe { (api.halt)() };
                         if rc == 0 {
-                            api.freeze_stm32_watchdogs(device_hint.as_deref());
+                            api.freeze_watchdogs(device_hint.as_deref());
                             Ok(())
                         } else {
                             Err(format!("暂停目标失败 (code {rc})"))
@@ -2464,7 +2427,7 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                 let device_hint = st.active_params.as_ref().map(|p| p.device.clone());
                 let res = match st.api.as_ref().filter(|a| a.is_target_connected()) {
                     Some(api) => {
-                        api.freeze_stm32_watchdogs(device_hint.as_deref());
+                        api.freeze_watchdogs(device_hint.as_deref());
                         match api.set_breakpoint(addr) {
                             Ok(bp) => {
                                 st.breakpoints.retain(|x| x.handle != bp.handle);
@@ -2512,7 +2475,7 @@ fn actor_loop(rx: Receiver<Command>, events: Sender<JLinkEvent>, status: Arc<Mut
                 let device_hint = st.active_params.as_ref().map(|p| p.device.clone());
                 let res = match st.api.as_ref().filter(|a| a.is_target_connected()) {
                     Some(api) => {
-                        api.freeze_stm32_watchdogs(device_hint.as_deref());
+                        api.freeze_watchdogs(device_hint.as_deref());
                         let used: Vec<u32> = st.watchpoints.iter().map(|w| w.slot).collect();
                         dwt_set_watchpoint(
                             &mut |a| api.read_mem_u32(a),
@@ -3098,15 +3061,6 @@ mod tests {
         );
         assert!(encode_dwt_watchpoint(0x2000_0102, "write", 4, true).is_err());
         assert!(encode_dwt_watchpoint(0x2000_0100, "exec", 4, false).is_err());
-    }
-
-    #[test]
-    fn recognizes_stm32f2_f4_f7_for_dbgmcu_watchdog_freeze() {
-        assert!(DllApi::is_stm32f2_f4_f7("STM32F407ZGT6"));
-        assert!(DllApi::is_stm32f2_f4_f7("stm32f429zi"));
-        assert!(DllApi::is_stm32f2_f4_f7("STM32F746NG"));
-        assert!(!DllApi::is_stm32f2_f4_f7("STM32F103C8"));
-        assert!(!DllApi::is_stm32f2_f4_f7("STM32H743VI"));
     }
 
     fn connect_params(serial: Option<u32>, device: &str) -> JLinkConnectParams {
