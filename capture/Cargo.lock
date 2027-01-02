@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "trace-capture"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "addr2line",
  "base64 0.22.1",
