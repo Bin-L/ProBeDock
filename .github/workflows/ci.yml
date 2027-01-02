@@ -81,8 +81,6 @@ jobs:
           foreach ($f in 'ProbeDock.exe', 'trace-capture.exe', 'ProbeDock.html') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "安装后缺少 $f" }
           }
-          # 开启界面调试端口，供下面检查真实界面。
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
           # 采集服务由界面加载后拉起，能查到状态说明界面确实运行了。
           $app = Start-Process (Join-Path $dir 'ProbeDock.exe') -PassThru
           $status = $null
@@ -95,10 +93,7 @@ jobs:
           "窗口：$($app.MainWindowTitle)"
           "服务：$((Get-Process trace-capture).Path)"
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          Get-CimInstance Win32_Process -Filter "name='msedgewebview2.exe'" | Select-Object -First 1 | ForEach-Object { "启动参数：$($_.CommandLine)" }
-          try { ./scripts/desktop-smoke.ps1 -ProcessId $app.Id -Version $version -OutDir ui-shots } catch { "::warning::界面自动化：$_" }
-          node scripts/desktop-smoke.mjs $version ui-shots
-          "调试端口方式退出码 $LASTEXITCODE"
+          ./scripts/desktop-smoke.ps1 -ProcessId $app.Id -Version $version -OutDir ui-shots
 
           # 在线更新：软件、后台服务和 AI 工具的 MCP 进程都开着时覆盖安装。
           $exe = Join-Path $dir 'trace-capture.exe'

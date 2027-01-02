@@ -32,6 +32,11 @@ try {
   $label = $button.Current.Name
   "状态栏：$label"
   Save-Shot 'main'
+  # 状态栏在窗口最下面，屏幕小时不能被任务栏挡住。
+  $rect = $button.Current.BoundingRectangle
+  $area = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+  "更新状态位置：$rect，屏幕可用范围：$area"
+  if ($rect.Bottom -gt $area.Bottom -or $rect.Right -gt $area.Right) { throw '更新状态超出了屏幕可见范围' }
   $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
   Wait-Element '更新页面' 10 { param($n) $n -eq '检查更新' } | Out-Null
   Start-Sleep 1
