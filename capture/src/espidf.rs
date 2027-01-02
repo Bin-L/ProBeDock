@@ -73,6 +73,13 @@ fn project_target(dir: &Path) -> Option<String> {
         .or_else(|| target_in(&dir.join("sdkconfig.defaults")))
 }
 
+/// 工程选定的芯片。`path` 是工程目录或其中的 CMakeLists.txt。
+pub fn project_chip(path: &str) -> Option<String> {
+    let p = Path::new(path.trim());
+    let dir = if p.is_dir() { p } else { p.parent()? };
+    project_target(dir).as_deref().and_then(idf_target_name)
+}
+
 /// `ESP32-S3`、`esp32s3` 等写法统一为 IDF 的目标名。
 pub fn idf_target_name(device: &str) -> Option<String> {
     let t: String = device

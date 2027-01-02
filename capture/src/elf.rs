@@ -169,6 +169,8 @@ pub fn resolve_rtt_address(elf_path: Option<&Path>, map_path: Option<&Path>) -> 
 pub struct ElfSymbolizer {
     loader: Loader,
     bytes: Vec<u8>,
+    /// Arm 代码地址的最低位是 Thumb 标志，查找前要抹掉；Xtensa 指令可以从奇数地址开始。
+    thumb: bool,
 }
 
 impl ElfSymbolizer {
@@ -177,7 +179,12 @@ impl ElfSymbolizer {
             Loader::new(path).map_err(|e| format!("加载 DWARF 调试符号失败 ({}): {e}", path.display()))?;
         let bytes = fs::read(path)
             .map_err(|e| format!("读取符号文件失败 ({}): {e}", path.display()))?;
-        Ok(Self { loader, bytes })
+        let thumb = object::File::parse(&*bytes).map_or(true, |o| o.architecture() == object::Architecture::Arm);
+        Ok(Self { loader, bytes, thumb })
+    }
+
+    fn code_addr(&self, addr: u32) -> u32 {
+        if self.thumb { addr & !1 } else { addr }
     }
 
     fn clean_dwarf_file(raw: Option<&str>) -> Option<String> {
@@ -222,7 +229,7 @@ impl ElfSymbolizer {
     }
 
     pub fn resolve(&self, addr: u32, is_return_addr: bool) -> ResolvedLocation {
-        let clean = addr & !1;
+        let clean = self.code_addr(addr);
         let candidates: [u64; 2] = if is_return_addr {
             [u64::from(clean.saturating_sub(2)), u64::from(clean)]
         } else {
@@ -273,7 +280,7 @@ impl ElfSymbolizer {
     }
 
     pub fn is_code_address(&self, addr: u32) -> bool {
-        let clean = u64::from(addr & !1);
+        let clean = u64::from(self.code_addr(addr));
         if clean == 0 {
             return false;
         }
@@ -320,7 +327,7 @@ impl ElfSymbolizer {
             if !seen.insert(val) || !self.is_code_address(val) {
                 continue;
             }
-            let loc = self.resolve(val, (val & 1) == 1);
+            let loc = self.resolve(val, self.thumb && (val & 1) == 1);
             if loc.function.is_some() || loc.file.is_some() {
                 out.push(loc);
             }

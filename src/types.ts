@@ -220,7 +220,7 @@ export interface DaemonStatus {
   devices?: DeviceSummary[];
   probe_device?: string | null;
   uart_device?: string | null;
-  /** 当前工程是 ESP-IDF 工程：经串口烧录，不使用调试探针。 */
+  /** 当前工程是 ESP-IDF 工程：经串口烧录，调试器按需接上。 */
   esp_idf?: boolean;
   /** 当前芯片不能自动加解读保护的原因；支持时为空。 */
   protection_unsupported?: string | null;

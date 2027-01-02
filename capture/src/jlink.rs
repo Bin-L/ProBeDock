@@ -630,7 +630,7 @@ impl DllApi {
             }
         }
         Err(format!(
-            "J-Link 芯片库不支持型号：{raw}（提示：STM32 系列可尝试去掉封装后缀，如 STM32F407ZGT6 → STM32F407ZG）"
+            "J-Link 芯片库不支持型号：{raw}（提示：STM32 系列可尝试去掉封装后缀，如 STM32F407ZGT6 → STM32F407ZG；较新的型号请升级 J-Link 软件）"
         ))
     }
 

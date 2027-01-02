@@ -2,6 +2,8 @@
 //! 清单供 AI（MCP `get_capabilities`）和界面读取，接口层也据此拦截不支持的操作，两边不会说法不一。
 
 use crate::chip::{self, Arch};
+use crate::esp_debug;
+use crate::probe;
 use crate::protection;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -13,6 +15,8 @@ pub struct Facts<'a> {
     /// `jlink_dll` / `probe_rs`；还无法确定时为空串。
     pub backend: &'a str,
     pub esp_idf: bool,
+    /// 乐鑫芯片的 IDF 目标名；没有填型号、工程也没选过时为 None。
+    pub esp_target: Option<&'a str>,
     pub probe_connected: bool,
     pub uart_connected: bool,
     pub uart_port: Option<&'a str>,
@@ -59,7 +63,22 @@ fn feature(
     Feature { id, support, tools, needs, note: note.into() }
 }
 
-const ESP_NO_PROBE: &str = "需要调试器，而 ProbeDock 不支持给 ESP32 接调试器";
+/// 该乐鑫芯片的 IDF 目标名，取自工程或填写的型号。
+fn esp_name(f: &Facts<'_>) -> Option<String> {
+    f.esp_target.or(f.device).and_then(crate::espidf::idf_target_name)
+}
+
+fn esp_debuggable(f: &Facts<'_>) -> bool {
+    // 还不知道具体型号时不拦截，连接时自然会核对。
+    probe::can_debug_esp(esp_name(f).as_deref().unwrap_or("esp32s3"))
+}
+
+fn jtag_wiring(f: &Facts<'_>) -> &'static str {
+    match esp_name(f) {
+        Some(t) if esp_debug::needs_external_jtag(&t) => "这个型号没有自带的 USB 调试口，需要外接 JTAG 调试器（如 ESP-Prog）；ST-Link 不能用",
+        _ => "用芯片自带的 USB 口即可，不需要另接调试器，同一根线还能看串口日志；probe_backend 与接口设置会自动处理",
+    }
+}
 
 fn esp32(f: &Facts<'_>) -> Vec<Feature> {
     use Support::*;
@@ -81,11 +100,26 @@ fn esp32(f: &Facts<'_>) -> Vec<Feature> {
             feature("flash", No, &["flash_and_run"], &[], note),
         )
     };
-    let no = |id, tools, instead: &str| feature(id, No, tools, &[], format!("{ESP_NO_PROBE}。{instead}"));
+    let can = esp_debuggable(f);
+    let xtensa = esp_name(f).as_deref().is_none_or(esp_debug::is_xtensa);
+    // 能用调试器时给出用法，不能时给出替代办法。
+    let jtag = |id, tools, needs, how: String, instead: &str| {
+        if can {
+            feature(id, Yes, tools, needs, how)
+        } else {
+            feature(id, No, tools, &[], format!("当前版本不能用调试器调试这个型号。{instead}"))
+        }
+    };
     vec![
         build,
         flash,
-        feature("reset", Yes, &["target_control"], UART, "action=reset 走串口 RTS 线；板子须有自动下载电路或使用芯片自带的 USB 口"),
+        feature(
+            "reset",
+            Yes,
+            &["target_control"],
+            if f.probe_connected { PROBE } else { UART },
+            "没连调试器时 action=reset 走串口 RTS 线，板子须有自动下载电路或使用芯片自带的 USB 口；连着调试器时由调试器复位，断点会保留",
+        ),
         feature("uart_log", Yes, &["read_logs", "wait_for_log", "expect_logs"], UART, "主要的观察手段。用芯片自带 USB 口看日志时，固件须启用 USB Serial/JTAG 控制台"),
         feature("send", Yes, &["send_input"], UART, "target=uart；固件需要自己读取串口命令"),
         feature(
@@ -93,18 +127,47 @@ fn esp32(f: &Facts<'_>) -> Vec<Feature> {
             Yes,
             &["read_logs", "expect_logs"],
             &["uart", "elf"],
-            "崩溃时固件会打印 Backtrace 或寄存器，ProbeDock 自动在下一行追加 `SYM:`，给出函数和源码行号。芯片里的固件必须与最近一次编译一致",
+            "没连调试器时，崩溃后固件会打印 Backtrace 或寄存器，ProbeDock 自动在下一行追加 `SYM:`，给出函数和源码行号。芯片里的固件必须与最近一次编译一致",
         ),
         feature("reset_reason", Yes, &["read_logs"], UART, "看启动日志的 `rst:0x…(原因)` 行，例如 TG0WDT_SYS_RST 是看门狗；也可在固件里打印 esp_reset_reason()"),
-        no("crash_diagnosis", &["diagnose_target"], "请看串口日志里的 Backtrace 和随后的 SYM 行"),
-        no("halt", &["target_control"], "halt / go / reset_halt 不可用；要停在某处，请在代码里加日志或 abort() 让它打印调用栈"),
-        no("breakpoints", &["debug_breakpoint", "debug_step", "wait_for_halt"], "请在关注的位置加 ESP_LOGI，再用 expect_logs 等待"),
-        no("watchpoints", &["debug_watchpoint"], "排查内存被改写，请在 menuconfig 开启堆内存检查或栈溢出检查"),
-        no("memory", &["read_memory", "write_memory"], "请在固件里用 ESP_LOG_BUFFER_HEX 打印"),
-        no("variables", &["read_variable", "write_variable"], "请用 ESP_LOGI 打印变量，或做一个串口命令配合 send_input 查询"),
-        no("peripherals", &["list_peripherals", "read_peripheral"], "请在固件里读取寄存器并打印"),
-        no("rtt_log", &["connect"], "请用串口日志"),
-        no("swo", &["swo_control"], "请用串口日志"),
+        jtag(
+            "crash_diagnosis",
+            &["diagnose_target"],
+            PROBE,
+            if xtensa {
+                "解码异常原因、出错地址和完整调用栈。连着调试器时程序崩溃会停在出错处，不打印 Backtrace 也不重启，先诊断再复位"
+            } else {
+                "解码异常原因和出错地址，只给出当前位置和上一级调用者。连着调试器时程序崩溃会停在出错处，不打印寄存器也不重启，先诊断再复位"
+            }
+            .into(),
+            "请看串口日志里的 Backtrace 和随后的 SYM 行",
+        ),
+        jtag("halt", &["target_control"], PROBE, esp_halt_note(f), "要停在某处，请在代码里加日志或 abort() 让它打印调用栈"),
+        jtag(
+            "breakpoints",
+            &["debug_breakpoint", "debug_step", "wait_for_halt"],
+            PROBE,
+            "通常只有 2 个硬件断点，用完请清除；双核一起停、一起走。断点会影响无线和界面的实时性".into(),
+            "请在关注的位置加 ESP_LOGI，再用 expect_logs 等待",
+        ),
+        feature("watchpoints", No, &["debug_watchpoint"], &[], "ESP32 不支持数据观察点。排查内存被改写：在 menuconfig 开启堆内存检查或栈溢出检查，或在可疑函数处设断点后 read_variable 比较"),
+        jtag(
+            "memory",
+            &["read_memory", "write_memory"],
+            PROBE,
+            if xtensa { "读写时会让 CPU 停顿极短时间，不要高频轮询" } else { "不需要暂停程序" }.into(),
+            "请在固件里用 ESP_LOG_BUFFER_HEX 打印",
+        ),
+        jtag("variables", &["read_variable", "write_variable", "list_symbols"], PROBE_ELF, "只能读写全局和静态变量".into(), "请用 ESP_LOGI 打印变量，或做一个串口命令配合 send_input 查询"),
+        if !can {
+            feature("peripherals", No, &["list_peripherals", "read_peripheral"], &[], "请在固件里读取寄存器并打印")
+        } else if f.has_svd == Some(false) {
+            feature("peripherals", Limited, &["list_peripherals", "read_peripheral"], &["probe", "svd"], "需要把 svd_path 设为乐鑫官方的 SVD 文件（github.com/espressif/svd）；或按技术参考手册的地址用 read_memory 读取")
+        } else {
+            feature("peripherals", Yes, &["list_peripherals", "read_peripheral"], &["probe", "svd"], "按寄存器和位域解码；默认跳过读取会改变状态的寄存器")
+        },
+        feature("rtt_log", No, &["connect"], &[], "请用串口日志"),
+        feature("swo", No, &["swo_control"], &[], "该内核没有 SWO 输出，请用串口日志"),
         feature(
             "read_protection",
             No,
@@ -113,6 +176,14 @@ fn esp32(f: &Facts<'_>) -> Vec<Feature> {
             "ESP32 用 Secure Boot 和 Flash 加密，写入 eFuse 后不可恢复，ProbeDock 不提供；请按乐鑫官方流程操作",
         ),
     ]
+}
+
+fn esp_halt_note(f: &Facts<'_>) -> String {
+    let mut note = format!("先用 connect(attach_debugger=true) 接上调试器：{}。连接期间看门狗会被关掉", jtag_wiring(f));
+    if f.no_auto_halt {
+        note.push_str("。用户已开启实时目标保护，不要主动暂停 CPU，除非用户同意");
+    }
+    note
 }
 
 fn debug_probe(f: &Facts<'_>, arch: Arch) -> Vec<Feature> {
@@ -131,7 +202,11 @@ fn debug_probe(f: &Facts<'_>, arch: Arch) -> Vec<Feature> {
                 No,
                 &["flash_and_run"],
                 PROBE,
-                "probe-rs 的内置目标库没有这个型号，无法连接和烧录。请核对型号写法，或改用 J-Link（probe_backend=jlink_dll）",
+                if core.is_some() {
+                    "probe-rs 没有收录这个型号的烧录算法。仍可按通用内核连接，断点、内存、变量和死机诊断都能用；烧录请用 J-Link（probe_backend=jlink_dll）或厂商工具"
+                } else {
+                    "probe-rs 的内置目标库没有这个型号，无法连接和烧录。请核对型号写法，或改用 J-Link（probe_backend=jlink_dll）"
+                },
             ),
             _ => feature("flash", Yes, &["flash_and_run"], PROBE, "烧录后自动校验、复位并接上 RTT"),
         },
@@ -240,13 +315,22 @@ fn is_esp(f: &Facts<'_>) -> bool {
 fn recipes(f: &Facts<'_>) -> Vec<Value> {
     let how = |goal: &str, steps: &str| json!({ "goal": goal, "how": steps });
     let mut out = if is_esp(f) {
-        vec![
+        let mut v = vec![
             how("改代码后验证", "build_firmware → flash_and_run（只改程序用 app_only=true）→ expect_logs 等待启动日志，fail_patterns 填 [\"Guru Meditation\", \"was called at PC\"]"),
-            how("查死机", "read_logs 查找 Guru Meditation 和 SYM 行，SYM 行就是出错的函数和源码行号"),
+            how("查死机", "先看日志：read_logs 查找 Guru Meditation 和 SYM 行，SYM 行就是出错的函数和源码行号，多数情况到这里就够了"),
             how("查反复重启", "read_logs 查看每次的 rst:0x…(原因)；看门狗类原因优先检查长时间占用 CPU 的任务和死锁"),
-            how("查变量或状态", "在代码里加 ESP_LOGI，重新编译烧录后看日志；不能直接读内存"),
             how("查界面卡顿或内存不足", "让固件定时打印 `fps=… heap=…` 这样的 key=value，用 read_logs 看趋势，界面上可画成波形"),
-        ]
+        ];
+        v.extend(if esp_debuggable(f) {
+            vec![
+                how("查变量或状态", "connect(attach_debugger=true) → read_variable（全局和静态变量），不用改代码；只在本地变量里的值要加 ESP_LOGI 打印"),
+                how("查卡死（不崩溃也不打印）", "connect(attach_debugger=true) → diagnose_target 看各级调用者；隔几秒再做一次，位置相同就是卡在那里"),
+                how("日志不够、要看崩溃瞬间的数据", "connect(attach_debugger=true) → 复现问题 → 日志出现“固件崩溃”后 diagnose_target、read_variable → 查完 target_control(reset)，最后 connect(attach_debugger=false)"),
+            ]
+        } else {
+            vec![how("查变量或状态", "在代码里加 ESP_LOGI，重新编译烧录后看日志；不能直接读内存")]
+        });
+        v
     } else {
         let riscv = chip::lookup(f.device).arch == Arch::RiscV;
         let mut v = vec![
@@ -264,7 +348,7 @@ fn recipes(f: &Facts<'_>) -> Vec<Value> {
     if f.multi_device {
         out.push(how(
             "两颗芯片通信联调",
-            "一颗走调试器 RTT、另一颗走串口，可同时连接。read_logs 不带 device_name，按时间先后对照两边日志；发送命令和等待结果时用 device_name 指明芯片",
+            "同一时间只能连一路调试器和一路串口。一颗走调试器 RTT、另一颗走串口，可同时连接。read_logs 不带 device_name，按时间先后对照两边日志；发送命令和等待结果时用 device_name 指明芯片",
         ));
     }
     out
@@ -288,6 +372,10 @@ fn cautions(f: &Facts<'_>) -> Vec<&'static str> {
         } else {
             "这个型号不在芯片表中，以下按通用 Cortex-M 估计，实际以操作结果为准"
         });
+    }
+    if is_esp(f) && esp_debuggable(f) {
+        out.push("调试器同一时间只能连一颗芯片：给 ESP32 接上调试口会断开 STM32 的调试器，反之亦然");
+        out.push("接着调试口时看门狗是关的，崩溃后也不会自动重启。查看门狗复位、验证自动恢复或长时间运行时，请先 connect(attach_debugger=false) 再复位一次");
     }
     if f.backend.is_empty() && !is_esp(f) {
         out.push("还没有连接调试器，SWO 和复位方式等以连接后的结果为准");
@@ -316,14 +404,15 @@ pub fn summary(f: &Facts<'_>) -> Value {
     let core = match s.arch {
         Arch::CortexM(c) => Some(c),
         Arch::RiscV => Some("RISC-V"),
+        _ if is_esp(f) => esp_name(f).map(|t| if esp_debug::is_xtensa(&t) { "Xtensa" } else { "RISC-V" }),
         _ => None,
     };
     json!({
         "chip": f.device,
         "family": family(f.device, f.esp_idf),
         "core": core,
-        "debug_path": if is_esp(f) { "uart" } else { "probe" },
-        "probe_backend": (!f.backend.is_empty() && !is_esp(f)).then_some(f.backend),
+        "debug_path": if !is_esp(f) { "probe" } else if esp_debuggable(f) { "uart+probe" } else { "uart" },
+        "probe_backend": (!f.backend.is_empty() && (!is_esp(f) || esp_debuggable(f))).then_some(f.backend),
         "ready": { "probe": f.probe_connected, "uart": f.uart_connected, "elf": f.has_elf },
         "next_step": next_step(f),
         "features": features(f),
@@ -347,10 +436,14 @@ pub fn refuse(f: &Facts<'_>, path: &str, mode: Option<&str>) -> Option<String> {
         _ => return None,
     };
     let chip = f.device.unwrap_or("ESP32");
-    features(f)
-        .into_iter()
-        .find(|x| x.id == id && x.support == Support::No)
-        .map(|x| format!("{chip} 不支持这个操作：{}", x.note))
+    let x = features(f).into_iter().find(|x| x.id == id)?;
+    if x.support == Support::No {
+        return Some(format!("{chip} 不支持这个操作：{}", x.note));
+    }
+    // ESP32 平时只开串口，调试器要单独接上；直接报“未连接”看不出该怎么做。
+    (is_esp(f) && !f.probe_connected && x.needs.contains(&"probe")).then(|| {
+        format!("{chip} 的调试器还没有接上：connect(attach_debugger=true)，或在界面点「连接调试器」。{}", jtag_wiring(f))
+    })
 }
 
 #[cfg(test)]
@@ -362,23 +455,38 @@ mod tests {
     }
 
     #[test]
-    fn esp32_points_to_serial_alternatives() {
-        let f = Facts { device: Some("esp32s3"), esp_idf: true, ..Default::default() };
-        for id in ["breakpoints", "memory", "variables", "crash_diagnosis", "halt", "swo"] {
-            let x = find(&f, id);
-            assert_eq!(x.support, Support::No, "{id}");
-            assert!(x.note.chars().count() > ESP_NO_PROBE.chars().count() + 5, "{id} 要说明替代办法");
+    fn esp32_debugs_over_its_builtin_usb_port() {
+        let off = Facts { device: Some("ESP32"), esp_target: Some("esp32s3"), esp_idf: true, ..Default::default() };
+        let f = Facts { probe_connected: true, ..off };
+        let can = probe::can_debug_esp("esp32s3");
+        for id in ["breakpoints", "memory", "variables", "crash_diagnosis", "halt"] {
+            let want = if can { Support::Yes } else { Support::No };
+            assert_eq!(find(&f, id).support, want, "{id}");
+        }
+        for (path, id) in [("/api/mem/read", "memory"), ("/api/debug/step", "breakpoints")] {
+            assert_eq!(refuse(&f, path, None).is_none(), can, "{id}");
+        }
+        // 做不到的要说明替代办法。
+        for p in ["/api/debug/watchpoint", "/api/swo"] {
+            assert!(refuse(&f, p, None).is_some_and(|m| m.contains("请") || m.contains("排查")), "{p}");
         }
         assert_eq!(find(&f, "crash_log_decode").support, Support::Yes);
-        let msg = refuse(&f, "/api/mem/read", None).unwrap();
-        assert!(msg.contains("esp32s3") && msg.contains("ESP_LOG"), "{msg}");
-        assert!(refuse(&f, "/api/target/reset", Some("halt")).is_some());
+        assert_eq!(find(&off, "reset").needs, UART);
         assert_eq!(refuse(&f, "/api/target/reset", Some("normal")), None);
-        assert_eq!(refuse(&f, "/api/target/reset", Some("uart_rts")), None);
         // 没填型号、只有 ESP-IDF 工程时也要认出来。
         let bare = Facts { esp_idf: true, ..Default::default() };
         assert_eq!(summary(&bare)["family"], "ESP32");
-        assert!(refuse(&bare, "/api/debug/step", None).is_some());
+        if can {
+            assert!(refuse(&off, "/api/mem/read", None).unwrap().contains("attach_debugger"), "要说明怎么接上");
+            assert_eq!(summary(&f)["core"], "Xtensa");
+            assert!(find(&f, "halt").note.contains("自带的 USB 口"));
+            let old = Facts { device: Some("ESP32"), ..Default::default() };
+            assert!(find(&old, "halt").note.contains("ESP-Prog"), "老型号没有自带调试口");
+            let c3 = Facts { device: Some("ESP32-C3"), ..Default::default() };
+            assert!(find(&c3, "crash_diagnosis").note.contains("上一级"), "RISC-V 没有完整调用栈");
+        }
+        let future = Facts { device: Some("ESP32-H99"), ..Default::default() };
+        assert!(refuse(&future, "/api/mem/read", None).unwrap().contains("ESP_LOG"));
     }
 
     #[test]
@@ -410,5 +518,8 @@ mod tests {
         assert!(summary(&other)["cautions"].to_string().contains("不在芯片表中"));
         let missing = Facts { device: Some("STM32F999"), backend: "probe_rs", probe_rs_target: Some(false), ..Default::default() };
         assert_eq!(find(&missing, "flash").support, Support::No);
+        let generic = Facts { device: Some("STM32WL33CC"), backend: "probe_rs", probe_rs_target: Some(false), ..Default::default() };
+        assert!(find(&generic, "flash").note.contains("仍可按通用内核连接"));
+        assert_eq!(find(&generic, "breakpoints").support, Support::Yes);
     }
 }

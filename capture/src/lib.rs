@@ -4,6 +4,7 @@ pub mod chip;
 pub mod config;
 pub mod discover;
 pub mod elf;
+pub mod esp_debug;
 pub mod espidf;
 pub mod firmware;
 mod http_auth;
@@ -1654,6 +1655,8 @@ impl SessionStore {
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct ConnectRequest {
+    /// 仅 ESP32：true 接上 JTAG 调试器，false 断开，省略则保持现状。
+    pub attach_debugger: Option<bool>,
     pub rtt_mode: Option<String>,
     pub probe_backend: Option<String>,
     pub probe_id: Option<String>,
@@ -1895,6 +1898,14 @@ fn is_esp32(cfg: &AppConfig) -> bool {
     cfg.device.as_deref().and_then(espidf::idf_target_name).is_some() || uses_esp_idf(cfg)
 }
 
+/// 乐鑫芯片的 IDF 目标名，如 `esp32s3`。以工程选定的为准，用户填写的型号常常只写 ESP32。
+fn esp_target(cfg: &AppConfig) -> Option<String> {
+    let project = cfg.project_path.as_deref().filter(|_| uses_esp_idf(cfg));
+    project
+        .and_then(espidf::project_chip)
+        .or_else(|| cfg.device.as_deref().and_then(espidf::idf_target_name))
+}
+
 pub struct Daemon {
     pub store: Arc<SessionStore>,
     pub config_path: PathBuf,
@@ -1999,6 +2010,7 @@ impl Daemon {
         backend_ov: Option<&str>,
         selector_ov: Option<&str>,
         custom_jlink_dir: Option<&str>,
+        esp: bool,
     ) -> &'static str {
         let cfg = self.config.lock().unwrap().clone();
         let wanted = backend_ov.unwrap_or(&cfg.probe_backend);
@@ -2009,7 +2021,7 @@ impl Daemon {
             .list_probes(custom_jlink_dir.map(str::to_owned).or(cfg.jlink_dir.clone()))
             .unwrap_or_default();
         let prs_probes = list_probe_rs_probes(&env.usb_probes);
-        choose_probe_backend(wanted, selector, env.jlink.found, &dll_probes, &prs_probes)
+        choose_probe_backend(wanted, selector, env.jlink.found, &dll_probes, &prs_probes, esp)
     }
 
     fn save_settings(&self, update: impl FnOnce(&mut AppConfig)) -> io::Result<(PathBuf, AppConfig)> {
@@ -2214,9 +2226,21 @@ impl Daemon {
     }
 
     /// ESP32 没有占用探针时，复位走串口的 RTS 线。
-    fn resets_over_uart(&self, name: &str) -> bool {
-        is_esp32(&self.config.lock().unwrap().view(Some(name)))
-            && !self.store.link_device(Link::Probe).is_some_and(|o| same_name(&o, name))
+    fn resets_over_uart(&self, name: Option<&str>) -> bool {
+        let cfg = self.config.lock().unwrap().view(name);
+        is_esp32(&cfg)
+            && match name {
+                Some(n) => !self.store.link_device(Link::Probe).is_some_and(|o| same_name(&o, n)),
+                None => !self.active_probe_status().connected,
+            }
+    }
+
+    /// 调试器当前连着的正是这个设备的乐鑫芯片。
+    fn esp_probe_open(&self, cfg: &AppConfig) -> bool {
+        let s = self.active_probe_status();
+        s.connected
+            && self.held_by_other(Link::Probe, cfg).is_none()
+            && s.device.as_deref().and_then(espidf::idf_target_name).is_some()
     }
 
     /// 请求里带 `device_name` 时：编译、烧录、连接先切换到该设备；
@@ -2244,7 +2268,7 @@ impl Daemon {
             }
             "/api/send" if matches!(v["target"].as_str(), Some("uart" | "com")) => Link::Uart,
             "/api/uart/lines" => Link::Uart,
-            "/api/target/reset" if v["mode"].as_str() == Some("uart_rts") || self.resets_over_uart(name) => Link::Uart,
+            "/api/target/reset" if v["mode"].as_str() == Some("uart_rts") || self.resets_over_uart(Some(name)) => Link::Uart,
             "/api/send" | "/api/swo" | "/api/symbols" => Link::Probe,
             p if ["/api/target/", "/api/mem/", "/api/var/", "/api/svd/", "/api/debug/"]
                 .iter()
@@ -2284,22 +2308,25 @@ impl Daemon {
             self.active_backend.lock().unwrap().clone()
         } else if matches!(cfg.probe_backend.as_str(), "jlink_dll" | "probe_rs") {
             cfg.probe_backend.clone()
-        } else if deep && !esp && !list_usb_probes().is_empty() {
-            self.select_effective_backend(Some(&cfg.probe_backend), cfg.probe_serial.as_deref(), None).to_owned()
+        } else if esp {
+            "probe_rs".into()
+        } else if deep && !list_usb_probes().is_empty() {
+            self.select_effective_backend(Some(&cfg.probe_backend), cfg.probe_serial.as_deref(), None, false).to_owned()
         } else {
             String::new()
         };
         let device = cfg.device.as_deref().filter(|d| !d.trim().is_empty());
-        let deep_probe = deep && !esp;
+        let target = esp_target(cfg);
         f(&capability::Facts {
             device,
             backend: &backend,
             esp_idf: uses_esp_idf(cfg),
+            esp_target: target.as_deref(),
             probe_connected,
             uart_connected: self.uart.status().active && holds(Link::Uart),
             uart_port: cfg.uart_port.as_deref().filter(|p| !p.trim().is_empty()),
             has_elf: deep && self.resolve_active_elf_path(cfg).is_some_and(|p| p.is_file()),
-            has_svd: (deep_probe && device.is_some()).then(|| {
+            has_svd: (deep && device.is_some()).then(|| {
                 svd::discover_svd_file(
                     cfg.svd_path.as_deref(),
                     None,
@@ -2309,7 +2336,7 @@ impl Daemon {
                 )
                 .is_some()
             }),
-            probe_rs_target: device.filter(|_| deep_probe).and_then(probe::has_builtin_target),
+            probe_rs_target: device.filter(|_| deep && !esp).and_then(probe::has_builtin_target),
             no_auto_halt: cfg.no_auto_halt,
             multi_device: cfg.devices.len() > 1,
         })
@@ -2356,10 +2383,6 @@ impl Daemon {
             (target, view)
         };
         self.with_facts(name.as_deref(), &cfg, false, |f| {
-            // 已经连上的调试器说明这条路走得通，不拦。
-            if f.probe_connected && is_esp32(&cfg) {
-                return None;
-            }
             capability::refuse(f, path, v["mode"].as_str())
         })
     }
@@ -2546,20 +2569,24 @@ impl Daemon {
             return Ok(());
         }
 
-        let dev = cfg
-            .device
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "请填写目标芯片型号（如 STM32F407ZGT6）".to_owned())?
-            .to_owned();
-
         let selector = cfg.probe_serial.clone();
         let backend = self.select_effective_backend(
             Some(&cfg.probe_backend),
             selector.as_deref(),
             cfg.jlink_dir.as_deref(),
+            is_esp32(cfg),
         );
+        // 乐鑫芯片以工程选定的型号为准，没填型号也能连。
+        let dev = match esp_target(cfg).filter(|_| backend == "probe_rs") {
+            Some(t) => t,
+            None => cfg
+                .device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "请填写目标芯片型号（如 STM32F407ZGT6）".to_owned())?
+                .to_owned(),
+        };
         let serial_number = selector.as_deref().and_then(|s| s.trim().parse::<u32>().ok());
         let conn = JLinkConnectParams {
             jlink_dir: cfg.jlink_dir.clone(),
@@ -2614,13 +2641,7 @@ impl Daemon {
         };
         self.stop_demo();
         self.store.mark_action();
-        self.activate_probe_transport(&cfg, rtt_addr).map_err(|e| {
-            if is_esp32(&cfg) {
-                format!("{e}\nProbeDock 不支持用调试器连接 ESP32：请打开串口查看日志，编译和烧录也只需要串口")
-            } else {
-                e
-            }
-        })?;
+        self.activate_probe_transport(&cfg, rtt_addr)?;
         self.remember_connection_config(cfg);
         self.store.set_label("硬件采集");
         Ok(self.status_json_with_refresh(false))
@@ -2665,12 +2686,19 @@ impl Daemon {
     }
 
     pub fn connect(&self, req: ConnectRequest) -> Result<Value, String> {
-        let cfg = self.apply_connect_request(req);
+        let attach = req.attach_debugger;
+        let mut cfg = self.apply_connect_request(req);
+        let esp_debug = attach == Some(true) && is_esp32(&cfg);
+        if esp_debug {
+            cfg.rtt_mode = "direct".into();
+        }
 
-        // ESP-IDF 设备用串口看日志；一键连接不能顺手把探针从 STM32 上抢走。
-        let wants_direct_rtt = cfg.rtt_mode.eq_ignore_ascii_case("direct")
-            && cfg.device.as_deref().is_some_and(|s| !s.trim().is_empty())
-            && !is_esp32(&cfg);
+        // ESP-IDF 设备用串口看日志；一键连接不能顺手把探针从 STM32 上抢走，
+        // 而且接上调试器会关掉看门狗、改变崩溃时的行为，只在用户明确要调试时才连。
+        let wants_direct_rtt = esp_debug
+            || cfg.rtt_mode.eq_ignore_ascii_case("direct")
+                && cfg.device.as_deref().is_some_and(|s| !s.trim().is_empty())
+                && !is_esp32(&cfg);
         let wants_telnet = cfg.rtt_mode.eq_ignore_ascii_case("telnet") && cfg.rtt_telnet_port > 0;
         let wants_uart = cfg.uart_port.as_deref().is_some_and(|s| !s.trim().is_empty());
 
@@ -2702,9 +2730,9 @@ impl Daemon {
         if wants_direct_rtt || wants_telnet {
             match self.activate_probe_transport(&cfg, validated_rtt_addr) {
                 Ok(()) => ok_count += 1,
-                Err(e) => errs.push(format!("J-Link/RTT: {e}")),
+                Err(e) => errs.push(format!("{}: {e}", if esp_debug { "调试器" } else { "J-Link/RTT" })),
             }
-        } else if self.held_by_other(Link::Probe, &cfg).is_none() {
+        } else if self.held_by_other(Link::Probe, &cfg).is_none() && (attach == Some(false) || !self.esp_probe_open(&cfg)) {
             self.release_link(Link::Probe);
         }
 
@@ -3117,6 +3145,9 @@ impl Daemon {
         if req.app_only {
             return Err("“仅烧录程序”只适用于 ESP-IDF 工程".into());
         }
+        if same_as_configured && cfg.device.as_deref().and_then(espidf::idf_target_name).is_some() {
+            return Err("ESP32 请打开 ESP-IDF 工程后烧录：需要一并写入引导程序和分区表，不能只烧单个固件文件".into());
+        }
 
         let artifacts = self.project_artifacts(&cfg, project.as_deref(), target.as_deref());
         let explicit = req
@@ -3219,7 +3250,13 @@ impl Daemon {
             req.probe_backend.as_deref(),
             selector.as_deref(),
             req.jlink_dir.as_deref(),
+            false,
         );
+        if backend == "probe_rs" {
+            if let Some(why) = probe::flash_refusal(&device) {
+                return Err(why);
+            }
+        }
         let flash_params = FlashParams {
             firmware_path: firmware,
             base_addr,
@@ -3341,6 +3378,11 @@ impl Daemon {
         if !busy_elsewhere {
             self.release_link(Link::Uart);
         }
+        // 烧录会反复复位芯片，调试器同时访问会互相打断，先断开，完成后再接回。
+        let debugging = self.esp_probe_open(cfg);
+        if debugging {
+            self.release_link(Link::Probe);
+        }
         self.stop_demo();
         self.store.mark_action();
         let scope = if req.app_only { "仅程序" } else { "全部分区" };
@@ -3378,6 +3420,14 @@ impl Daemon {
             } else if flashed.is_ok() {
                 let _ = self.uart.pulse_reset(100);
             }
+        }
+        if debugging {
+            let back = (0..5).any(|i| {
+                thread::sleep(Duration::from_millis(if i == 0 { 300 } else { 1000 }));
+                self.activate_probe_transport(cfg, None).is_ok()
+            });
+            let text = if back { "调试器已重新连接，之前的断点需要重新设置" } else { "调试器没有自动接回，需要时请重新连接" };
+            note = Some(note.map_or_else(|| text.to_owned(), |n| format!("{n}；{text}")));
         }
         flashed.inspect_err(|e| {
             self.store.push_device_event(cfg.active_device.clone(), format!("⚠ {e}"), false);
@@ -4594,7 +4644,7 @@ fn route_http(
             let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
             let mode = v["mode"].as_str().unwrap_or("normal");
             let over_uart = mode.eq_ignore_ascii_case("normal")
-                && v["device_name"].as_str().is_some_and(|n| daemon.resets_over_uart(n));
+                && daemon.resets_over_uart(v["device_name"].as_str().map(str::trim).filter(|s| !s.is_empty()));
             if over_uart || mode.eq_ignore_ascii_case("uart_rts") {
                 let ms = v["ms"].as_u64().unwrap_or(100);
                 match daemon.uart_rts_reset(ms) {
@@ -5639,6 +5689,23 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "probe-rs-backend")]
+    #[test]
+    fn unflashable_chip_is_refused_before_touching_the_probe() {
+        let (dir, d) = test_daemon("refuse");
+        let fw = dir.join("fw.bin");
+        fs::write(&fw, [0u8; 64]).unwrap();
+        let flash = |device: &str| {
+            let body = json!({"firmware_path": fw, "device": device, "probe_backend": "probe_rs", "unlock_protection": true});
+            d.flash(serde_json::from_value(body).unwrap()).unwrap_err()
+        };
+        assert!(flash("STM32U3C5ZI").contains("换接 J-Link"));
+        // 能烧录的型号会继续往下走，停在没有接调试器这一步。
+        assert!(!flash("STM32H563ZI").contains("换接 J-Link"));
+        drop(d);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn capabilities_follow_each_devices_chip_and_link() {
         let (dir, d) = test_daemon("caps");
@@ -5662,8 +5729,9 @@ mod tests {
         assert_eq!(d.capabilities(Some("h563")).unwrap()["devices"].as_array().unwrap().len(), 1);
 
         let refuse = |path: &str, v: Value| d.refuse_unsupported(path, &serde_json::to_vec(&v).unwrap());
-        // 当前设备是 S3：直接给出替代办法，而不是“没有连接探针”。
-        assert!(refuse("/api/mem/read", json!({})).unwrap().contains("ESP_LOG"));
+        // 当前设备是 S3：说明怎么接上调试器或改用什么，而不是只说“没有连接探针”。
+        let msg = refuse("/api/mem/read", json!({})).unwrap();
+        assert!(msg.contains(if probe::can_debug_esp("esp32s3") { "attach_debugger" } else { "ESP_LOG" }), "{msg}");
         assert!(refuse("/api/mem/read", json!({"device_name":"H563"})).is_none());
         // 探针连着 H563 时，不带设备名的请求针对 H563，不应按 S3 拦截。
         d.store.set_link_device(Link::Probe, Some("H563".into()));

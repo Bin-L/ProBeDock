@@ -28,9 +28,9 @@
 1. **后端守护进程（`capture/`）**：
    - **`lib.rs`**：单实例 HTTP 服务（默认绑定 `127.0.0.1:37651`）、`LogStore` 内存 4000 行环形缓存 + `.jsonl` 磁盘落盘回溯、Epoch 轮次切换与设备自行重启检测（60 秒内合计约 4 次启动即告警，上位机复位不计入）；为 `Row` 维护可选 `direction`（`"tx"` / `"rx"`）并在 `compact=1` 输出 `[#id UART TX]` / `[#id RTT#ch RX]` 等方向标签，并在回放筛选上保持同步。`last_build` 记录最近一次编译的工程、目标与产物，烧录、RTT 定位和符号解析都据此取文件；编译、烧录等硬件任务由任务锁互斥，进度见 `/api/status` 的 `job`。
      - **多设备**：配置顶层字段是当前设备的设置，`devices` 保存各设备档案，切换时互换。探针与串口链路各记录所属设备（`Link::{Probe,Uart}`），入库的 `Row.device` 取自链路归属而非当前设备，因此切换设备不影响已连接链路的标记、符号解析和分帧。请求带 `device_name` 时由 `route_to_device` 统一处理：连接、编译、烧录先切换设备，直接操作硬件的请求核对链路归属。重启检测按设备分开计数。
-   - **`jlink.rs` / `probe.rs`**：双调试探针引擎。优先通过 `libloading` 动态加载系统探索到的 `JLink_x64.dll`；在 `Flash` / `Reset` 放行前通过 `clear_rtt_magic_if_present` + `wait_rtt_magic_ready` 兼容带 Bootloader 跳转的固件，确保完整识别多通道 RTT 描述符；当未指定或使用通用 CMSIS-DAP / ST-Link / WCH-Link / RISC-V 时路由至 `probe-rs`。两者共用固件回读校验、DWT 观察点编码（区分 ARMv7-M / ARMv8-M）与 Cortex-M 现场分析，并轮询 `DHCSR.S_RESET_ST` 发现芯片自行复位。
+   - **`jlink.rs` / `probe.rs`**：双调试探针引擎。优先通过 `libloading` 动态加载系统探索到的 `JLink_x64.dll`；在 `Flash` / `Reset` 放行前通过 `clear_rtt_magic_if_present` + `wait_rtt_magic_ready` 兼容带 Bootloader 跳转的固件，确保完整识别多通道 RTT 描述符；当未指定或使用通用 CMSIS-DAP / ST-Link / WCH-Link / RISC-V 时路由至 `probe-rs`。乐鑫芯片由官方插件 `probe-rs-espressif` 支持，只走 `probe-rs`：自动选择芯片自带的 USB 调试口（不会与同板的 ST-Link 混淆），各核一起停、一起走，并代为处理固件经调试口发来的请求；`esp_debug.rs` 解读异常原因和 Xtensa 调用栈。两者共用固件回读校验、DWT 观察点编码（区分 ARMv7-M / ARMv8-M）与 Cortex-M 现场分析，并轮询 `DHCSR.S_RESET_ST` 发现芯片自行复位。
    - **`protection.rs`**：STM32 / GD32 读保护。`prepare` 在擦写前核对芯片 ID、内核与选项字节布局，读取保护级别并按需解除，`lock_after_flash` 回读校验后写入 Level 1；两后端只实现寄存器读写、复位和重连。其余选项位保持原值，任何路径都不写 Level 2。
-   - **`chip.rs` / `capability.rs`**：`chip.rs` 是各系列的差异表（内核、复位标志寄存器、看门狗冻结寄存器），两种后端共用；没有核对过资料的系列留空。`capability.rs` 结合芯片、后端、工程和连接生成功能清单，`get_capabilities` 与接口拦截使用同一份数据。新增芯片系列时改这两处。
+   - **`chip.rs` / `capability.rs`**：`chip.rs` 是各系列的差异表（内核、复位标志寄存器、看门狗冻结寄存器），两种后端共用；没有核对过资料的系列留空，只影响这几项，不影响烧录和调试。`capability.rs` 结合芯片、后端、工程和连接生成功能清单，`get_capabilities` 与接口拦截使用同一份数据。新增芯片系列时改这两处。
    - **`firmware.rs` / `progress.rs`**：HEX/ELF/BIN 段解析，以及编译、烧录的任务进度。
    - **`input.rs`**：Windows 异步/同步混合 COM 口读写管理器（`UartManager::start` 在 600ms 内直报打开失败、`stop` 同步回收 OS 串口句柄）以及 Telnet RTT IAC 过滤与 UTF-8 安全分帧器。
    - **`build.rs` / `keil.rs`**：统一工程识别与构建输出解析器（Keil UV4、CMake File API `codemodel-v2`、CMSIS `cbuild`、IAR `iarbuild`、Rust `Cargo`）。

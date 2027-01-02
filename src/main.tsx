@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createRoot } from "react-dom/client";
 import { api, isDesktop, setRequestDevice } from "./api";
 import { DeviceManager, DeviceTabs } from "./DevicePanel";
-import { devicesInRows, sameDevice, type DeviceAction } from "./devices";
+import { coreDebugBlocked, devicesInRows, isEsp, sameDevice, type DeviceAction } from "./devices";
 import { BoardPresets, SerialPortPicker } from "./ConnectionSettings";
 import {
   DEFAULT_MACROS,
@@ -762,6 +762,8 @@ function App() {
   const activeDevice = cfg.active_device ?? null;
   setRequestDevice(activeDevice);
   const isEspIdf = Boolean(daemonStatus?.esp_idf);
+  const isEspChip = isEspIdf || isEsp(cfg.device);
+  const probeName = isEspChip ? "调试器" : "J-Link";
   const [appOnly, setAppOnly] = useState(false);
   const [deviceFilter, setDeviceFilter] = useState("ALL");
   const [buildResult, setBuildResult] = useState<BuildResult | null>(null);
@@ -1423,7 +1425,7 @@ function App() {
     runAction("disconnectJlink", async () => {
       const st = await api.disconnectJlink();
       setDaemonStatus(st);
-      setBannerMsg({ kind: "warn", text: "已断开 J-Link / RTT 链路" });
+      setBannerMsg({ kind: "warn", text: `已断开${isEspChip ? "调试器，请复位一次以恢复看门狗" : " J-Link / RTT 链路"}` });
     });
 
   const handleConnectUart = () =>
@@ -1872,7 +1874,10 @@ function App() {
   const jlinkDot = daemonStatus?.jlink.rtt_active
     ? "ok"
     : daemonStatus?.jlink.connected
-      ? "warn"
+      ? // ESP32 没有 RTT，接上就算就绪。
+        isEsp(daemonStatus.jlink.device)
+        ? "ok"
+        : "warn"
       : daemonStatus?.jlink.last_error
         ? "err"
         : "";
@@ -1976,15 +1981,15 @@ function App() {
     }
   }, [writeError, pushToast]);
 
-  // 调试按钮只对探针连着的设备有效；ESP32 走串口，没有这些功能。
-  const probeOnOther =
-    multiDevice && Boolean(daemonStatus?.probe_device) && !sameDevice(daemonStatus?.probe_device, activeDevice);
-  const coreDebugOff = (isEspIdf && !sameDevice(daemonStatus?.probe_device ?? "-", activeDevice)) || probeOnOther;
-  const coreDebugHint = !coreDebugOff
-    ? undefined
-    : isEspIdf
-      ? "ESP32 通过串口烧录和查看日志，暂不支持暂停和现场诊断"
-      : `调试探针正连接「${daemonStatus?.probe_device}」`;
+  // 调试按钮只对探针连着的设备有效；ESP32 平时只开串口，需要时再接上调试器。
+  const coreDebugHint = coreDebugBlocked({
+    esp: isEspChip,
+    probeConnected: Boolean(daemonStatus?.jlink.connected),
+    multiDevice,
+    probeDevice: daemonStatus?.probe_device,
+    activeDevice,
+  });
+  const coreDebugOff = Boolean(coreDebugHint);
   const logDevices = useMemo(
     () => (multiDevice ? devicesInRows(rows, devices.map((d) => d.name)) : []),
     [rows, multiDevice, daemonStatus?.devices]
@@ -2078,10 +2083,10 @@ function App() {
                         : ""
                     }`
                   : daemonStatus?.jlink.connected
-                    ? `J-Link 已连 (${daemonStatus.jlink.device ?? "待发现 RTT"})`
+                    ? `${isEsp(daemonStatus.jlink.device) ? "调试器" : "J-Link"} 已连 (${daemonStatus.jlink.device ?? "待发现 RTT"})`
                     : (daemonStatus?.probes.length ?? 0) > 0
                       ? `探针就绪 (${daemonStatus!.probes.length})`
-                      : "J-Link 未接入"}
+                      : `${probeName} 未接入`}
               </span>
               {daemonStatus?.jlink.connected || daemonStatus?.jlink.rtt_active ? (
                 <button
@@ -2089,7 +2094,7 @@ function App() {
                   className="btn xs"
                   disabled={Boolean(busy)}
                   onClick={() => void handleDisconnectJlink()}
-                  title="仅断开 J-Link / RTT"
+                  title={`仅断开 ${probeName}，不影响串口`}
                 >
                   {busy === "disconnectJlink" ? "断开中…" : "断开"}
                 </button>
@@ -2100,7 +2105,7 @@ function App() {
                   disabled={Boolean(busy)}
                   onClick={() => void handleConnectJlink()}
                 >
-                  {busy === "connectJlink" ? "连接中…" : "连接 J-Link"}
+                  {busy === "connectJlink" ? "连接中…" : `连接${isEspChip ? "" : " "}${probeName}`}
                 </button>
               )}
             </div>
@@ -2414,7 +2419,7 @@ function App() {
                       disabled={Boolean(busy)}
                       onClick={() => void handleDisconnectJlink()}
                     >
-                      断开 J-Link
+                      断开 {probeName}
                     </button>
                   ) : (
                     <button
@@ -2423,7 +2428,7 @@ function App() {
                       disabled={Boolean(busy)}
                       onClick={() => void handleConnectJlink()}
                     >
-                      连接 J-Link
+                      连接 {probeName}
                     </button>
                   )}
                 </div>
@@ -2447,7 +2452,7 @@ function App() {
                 >
                   <option value="auto">自动（优先 J-Link DLL，次选 probe-rs）</option>
                   <option value="jlink_dll">SEGGER J-Link DLL 直连</option>
-                  <option value="probe_rs">probe-rs（ST-Link / CMSIS-DAP / RISC-V）</option>
+                  <option value="probe_rs">probe-rs（ST-Link / CMSIS-DAP / RISC-V / ESP32）</option>
                 </select>
               </div>
 
@@ -2511,6 +2516,12 @@ function App() {
                   value={cfg.device ?? ""}
                   onChange={(e) => patchCfg({ device: e.target.value || null })}
                 />
+                {isEspChip && (
+                  <div className="hint-line">
+                    平时只开串口即可。需要断点、读变量时再连接调试器：S3 / C3 / C5 / C6 / H2 / P4 用芯片自带的 USB 口，
+                    ESP32 / S2 / C2 需外接 JTAG。接口会自动选 JTAG，下面的接口和 RTT 设置不用改。连接期间看门狗会关闭，崩溃时停在出错处而不重启。
+                  </div>
+                )}
               </div>
 
               <div className="grid-3">

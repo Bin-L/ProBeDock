@@ -71,7 +71,7 @@ pub fn serve() -> io::Result<()> {
 
 const INSTRUCTIONS: &str = "ProbeDock builds, flashes and debugs microcontroller firmware on real hardware.\n\
 1. Start with get_capabilities: what is possible depends on the chip and the debug probe. Follow its recipes and cautions, and do not retry a feature marked support=no; use the alternative in its note.\n\
-2. ESP32 chips are built with ESP-IDF, flashed and observed over the serial port; they have no breakpoints, memory reads or diagnose_target here. Crash backtraces in the log are followed by a SYM line with function and source line.\n\
+2. ESP32 chips are built with ESP-IDF and flashed over the serial port. Start from the serial log: crash backtraces are followed by a SYM line with function and source line. When logs are not enough, connect(attach_debugger=true) enables breakpoints, memory, variables and diagnose_target through the built-in USB port (S3, C3, C5, C6, C61, H2, P4) or an external JTAG probe. While attached, watchdogs are off and a crash halts the chip instead of printing a backtrace and rebooting; detach with attach_debugger=false when done.\n\
 3. STM32 / GD32 and other Cortex-M chips go through a debug probe. After a crash run diagnose_target before any reset, otherwise the evidence is lost.\n\
 4. On products with several chips pass device_name so that a command cannot reach the wrong chip.\n\
 5. Ask the user before anything that erases the whole chip or changes read protection or PRODUCT_STATE.";
@@ -124,7 +124,7 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "get_capabilities",
-                "description": "What works and what does not on each chip of the current setup, with the recommended way to reach common goals (verify a change, find a crash, explain a reboot loop, inspect state, multi-chip communication). Takes the chip family, debug probe, project and live connections into account: e.g. ESP32 has no breakpoints or memory access here and is debugged through serial logs with automatic source-line decoding, while SWO needs a J-Link. Call this before choosing a debugging approach and after switching chip or probe. `support` is yes / limited / no; when it is no, `note` names the alternative. Also lists cautions that must be respected.",
+                "description": "What works and what does not on each chip of the current setup, with the recommended way to reach common goals (verify a change, find a crash, explain a reboot loop, inspect state, multi-chip communication). Takes the chip family, debug probe, project and live connections into account: e.g. ESP32 is observed through serial logs with automatic source-line decoding and can be attached over JTAG on demand, while SWO needs a J-Link. Call this before choosing a debugging approach and after switching chip or probe. `support` is yes / limited / no; when it is no, `note` names the alternative. Also lists cautions that must be respected.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -150,11 +150,12 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "connect",
-                "description": "Connect or reconfigure J-Link DLL / probe-rs (ST-Link, CMSIS-DAP, RISC-V) direct RTT (or Telnet 19021 fallback) and/or UART COM port without restarting the daemon.",
+                "description": "Connect or reconfigure J-Link DLL / probe-rs (ST-Link, CMSIS-DAP, RISC-V, ESP32 USB-JTAG) direct RTT (or Telnet 19021 fallback) and/or UART COM port without restarting the daemon.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "rtt_mode": {"type": "string", "enum": ["direct", "telnet", "off"]},
+                        "attach_debugger": {"type": "boolean", "description": "ESP32 only. connect normally opens just the serial log; true also attaches the JTAG debugger (built-in USB port or external JTAG probe) for breakpoints, memory, variables and diagnose_target, false detaches it. Omit to leave it as is. Takes the single debug-probe link away from another chip."},
                         "probe_backend": {"type": "string", "enum": ["auto", "jlink_dll", "probe_rs"], "description": "Debug probe backend: auto (J-Link DLL first, fallback probe-rs), jlink_dll, or probe_rs."},
                         "probe_id": {"type": "string", "description": "Optional probe selector (e.g. 'jlink:601012345' or '0483:374B:SERIAL')."},
                         "rtt_framing": {"type": "string", "enum": ["line", "raw"], "description": "RTT log framing mode: UTF-8 lines or raw HEX byte frames."},

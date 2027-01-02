@@ -30,7 +30,7 @@ args = ["--mcp"]
 ## 典型 AI 硬件在环闭环流程
 
 1. **`get_status`**（可选 `refresh: true`）→ 获取本机探测到的 J-Link DLL、Keil/CMake/CubeCLT 路径、在线 USB 探针与可用 COM 口。
-2. **`get_capabilities`** → 查看这颗芯片和调试器能做什么，按其中的推荐步骤选择调试方式。例如 ESP32 走串口日志，没有断点；SWO 只有 J-Link 可用。对不支持的操作，接口会拒绝并说明替代办法。
+2. **`get_capabilities`** → 查看这颗芯片和调试器能做什么，按其中的推荐步骤选择调试方式。例如 ESP32 先看串口日志，需要断点或读变量时再用 `connect(attach_debugger=true)` 接上调试器；SWO 只有 J-Link 可用。对不支持的操作，接口会拒绝并说明替代办法。
 3. **`inspect_project`** → 解析工程文件（`.uvprojx` / `.uvmpw` / `CMakeLists.txt` / `*.csolution.yml` / `*.ewp` / `Cargo.toml`）或 `.elf/.axf`，自动提取芯片型号、构建产物与 `_SEGGER_RTT` 地址。
 4. **`connect`** → 建立 `J-Link DLL` / `probe-rs` RTT 直连与/或 `UART COM` 串口采集（支持文本行与 Raw HEX）。
 5. **`build_firmware`** + **`flash_and_run`** → 编译并烧录（与上次固件相同且回读一致时跳过擦写直接复位；编译失败后拒绝烧录旧产物），自动递增 **Epoch** 并重新挂载 RTT。
@@ -62,7 +62,7 @@ args = ["--mcp"]
 ### 二、连接与硬件控制（6 个）
 | 工具名 | 作用 | 主要参数 |
 | :--- | :--- | :--- |
-| `connect` | 连接或重配置 J-Link/probe-rs RTT（直连或 Telnet 19021）及 UART COM 串口 | `rtt_mode`, `probe_backend`, `probe_id`, `device`, `serial_number`, `interface`, `speed_khz`, `rtt_address`, `uart_port`, `uart_baud`, `rtt_framing`, `uart_framing` 等 |
+| `connect` | 连接或重配置 J-Link/probe-rs RTT（直连或 Telnet 19021）及 UART COM 串口 | `rtt_mode`, `attach_debugger`（仅 ESP32：`true` 接上调试器，`false` 断开）, `probe_backend`, `probe_id`, `device`, `serial_number`, `interface`, `speed_khz`, `rtt_address`, `uart_port`, `uart_baud`, `rtt_framing`, `uart_framing` 等 |
 | `disconnect` | 断开并释放全部 J-Link/probe-rs 与串口句柄 | 无 |
 | `target_control` | 复位、暂停、恢复运行芯片，或通过 UART RTS 脉冲复位。`core` / `pin` 复位仅支持 J-Link | `action`* (`reset` / `reset_halt` / `halt` / `go` / `uart_rts_reset`), `reset_mode`, `ms` |
 | `target_power` | 控制 J-Link Pin-19 5V 目标供电，或执行已配置的外部电源脚本（`{action}` / `PROBEDOCK_POWER_ACTION`）；probe-rs 只能用脚本 | `action`* (`on` / `off` / `cycle`) |

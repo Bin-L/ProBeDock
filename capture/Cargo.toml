@@ -5,7 +5,7 @@ edition = "2021"
 
 [features]
 default = ["probe-rs-backend"]
-probe-rs-backend = ["dep:probe-rs"]
+probe-rs-backend = ["dep:probe-rs", "dep:probe-rs-espressif"]
 
 [dependencies]
 addr2line = "0.24"
@@ -14,6 +14,7 @@ gimli = "0.31"
 libloading = "0.8"
 object = "0.36"
 probe-rs = { version = "0.32", default-features = false, features = ["builtin-targets", "builtin-formats"], optional = true }
+probe-rs-espressif = { version = "0.32", optional = true }
 regex = "1"
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }

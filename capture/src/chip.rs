@@ -66,6 +66,16 @@ const F_H7: Flags = &[
     (21, "BOR (欠压复位)"),
 ];
 
+/// WB0 / WL3 沿用蓝牙芯片的布局，只有一个看门狗标志。
+const F_BLUENRG: Flags = &[
+    (30, "LOCKUP (内核锁死复位)"),
+    (29, "WDG (看门狗复位)"),
+    (28, "SFT (软件复位)"),
+    (27, "POR/BOR (上电或欠压复位)"),
+    (26, "PAD (复位引脚)"),
+];
+const F_GD_V12: Flags = std_flags![POR, (23, "V12 (内核电源复位)")];
+
 const WDG: u32 = (1 << 11) | (1 << 12);
 const WDG_CR: u32 = (1 << 8) | (1 << 9);
 const M4_FZ: &[(u32, u32)] = &[(0xE004_2008, WDG)];
@@ -115,7 +125,7 @@ const SERIES: &[Series] = &[
     series(&["STM32L4"], M4, Some((0x4002_1094, F_BORP_OBL_FW)), M4_FZ),
     series(&["STM32L5"], M33, Some((0x4002_1094, F_BORP_OBL)), V8_FZ),
     clocked(series(&["STM32U0"], M0P, Some((0x4002_1094, F_PWR_OBL)), M0_FZ), 0x4002_1050, 0),
-    series(&["STM32U3"], M33, None, V8_FZ),
+    series(&["STM32U3"], M33, Some((0x4003_0D14, F_BORP_OBL)), V8_FZ),
     series(&["STM32U5"], M33, Some((0x4602_0CF4, F_BORP_OBL)), V8_FZ),
     series(&["STM32H5"], M33, Some((0x4402_0CF4, F_BORP)), &[(0x4402_4008, WDG)]),
     series(
@@ -137,21 +147,22 @@ const SERIES: &[Series] = &[
         &[(0x5C00_1034, 1 << 6), (0x5C00_1054, 1 << 18)],
     ),
     series(&["STM32WBA"], M33, Some((0x4602_0CF4, F_BORP_OBL)), V8_FZ),
-    series(&["STM32WB0"], M0P, None, &[]),
+    series(&["STM32WB0"], M0P, Some((0x4840_0094, F_BLUENRG)), &[]),
     series(&["STM32WB"], M4, Some((0x5800_0094, F_BORP_OBL)), WB_FZ),
-    series(&["STM32WL3"], M0P, None, &[]),
+    series(&["STM32WL3"], M0P, Some((0x4840_0094, F_BLUENRG)), &[(0x4000_8004, 1 << 14)]),
     series(&["STM32WL"], M4, Some((0x5800_0094, F_BORP_OBL)), WB_FZ),
+    // N6 通常运行在安全态，调试器从非安全地址读到的可能是 0，不适配以免误导。
     series(&["STM32N6"], "Cortex-M55", None, &[]),
     riscv(&["GD32VF", "GD32VW", "CH32V", "CH32X", "CH32L1"]),
     series(&["GD32F10", "GD32F20"], M3, Some((0x4002_1024, F_BASIC)), F1_FZ),
     series(&["GD32F13", "GD32F15", "GD32F17", "GD32F19"], M3, Some((0x4002_1024, F_POR_OBL)), F1_FZ),
     series(&["GD32F30", "GD32C10"], M4, Some((0x4002_1024, F_BASIC)), F1_FZ),
     series(&["GD32F31", "GD32F33", "GD32F35"], M4, Some((0x4002_1024, F_POR_OBL)), F1_FZ),
-    series(&["GD32F403", "GD32E10"], M4, None, F1_FZ),
+    series(&["GD32F403", "GD32E10"], M4, Some((0x4002_1024, F_BASIC)), F1_FZ),
     series(&["GD32F4"], M4, Some((0x4002_3874, F_POR_BOR)), M4_FZ),
     series(&["GD32E50"], M33, Some((0x4002_1024, F_POR_BOR)), &[(0xE004_4004, WDG_CR)]),
     series(&["GD32E23"], M23, Some((0x4002_1024, F_POR_OBL)), &[(0x4001_5804, WDG_CR)]),
-    series(&["GD32L233"], M23, None, &[(0x4001_5804, WDG_CR)]),
+    series(&["GD32L233"], M23, Some((0x4002_1024, F_GD_V12)), &[(0x4001_5804, WDG_CR)]),
 ];
 
 static ESP32: Series =
@@ -257,7 +268,10 @@ mod tests {
         assert!(reason("STM32H563ZI", 0x4402_0CF4, (1 << 27) | (1 << 26)).unwrap().contains("上电或欠压"));
         assert!(reason("STM32H563ZI", 0x4402_0CF4, 0).unwrap().contains("已清除"));
         assert_eq!(reason("nRF52840_xxAA", 0, 0), None);
-        assert_eq!(reason("STM32U385RG", 0, 0), None, "没核对过的系列不猜");
+        assert_eq!(reason("STM32U385RG", 0x4003_0D14, 1 << 29).as_deref(), Some("IWDG (独立看门狗复位)"));
+        assert_eq!(reason("STM32WL33CC", 0x4840_0094, 1 << 29).as_deref(), Some("WDG (看门狗复位)"));
+        assert!(reason("GD32L233RC", 0x4002_1024, 1 << 23).unwrap().contains("V12"));
+        assert_eq!(reason("STM32N657X0", 0, 0), None, "安全态读不可靠，不猜");
     }
 
     #[test]

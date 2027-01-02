@@ -1,5 +1,6 @@
 use crate::discover::UsbProbeDiagnostic;
 use crate::elf::ResolvedLocation;
+use crate::esp_debug;
 use crate::jlink::{
     BreakpointInfo, FlashParams, FlashResult, HaltWaitResult, JLinkConnectParams, JLinkEvent,
     JLinkProbeInfo, JLinkStatus, TargetDiagnosis, WatchpointInfo,
@@ -42,11 +43,85 @@ pub fn probe_rs_device_candidates(raw: &str) -> Vec<String> {
     out
 }
 
+/// 加载乐鑫芯片与其自带 USB 调试口的支持。列举探针、查找型号之前都要先调用。
+#[cfg(feature = "probe-rs-backend")]
+fn load_plugins() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(probe_rs_espressif::register_plugin);
+}
+
 /// probe-rs 的内置目标库是否收录该型号。未编译该后端时为 None。
 #[cfg(feature = "probe-rs-backend")]
 pub fn has_builtin_target(device: &str) -> Option<bool> {
+    load_plugins();
     let registry = probe_rs::config::Registry::from_builtin_families();
     Some(probe_rs_device_candidates(device).iter().any(|c| registry.get_target_by_name(c).is_ok()))
+}
+
+/// 经 probe-rs（ST-Link / CMSIS-DAP）能否烧录该型号；不能时返回给用户看的原因。
+/// 要在动芯片之前问：解除读保护会擦除整片，擦完才发现写不进去就晚了。
+#[cfg(feature = "probe-rs-backend")]
+pub fn flash_refusal(device: &str) -> Option<String> {
+    load_plugins();
+    let registry = probe_rs::config::Registry::from_builtin_families();
+    let target = probe_rs_device_candidates(device)
+        .iter()
+        .find_map(|c| registry.get_target_by_name(c).ok());
+    if target.is_some_and(|t| !t.flash_algorithms.is_empty()) {
+        return None;
+    }
+    Some(format!(
+        "{device} 不能用 ST-Link / CMSIS-DAP 烧录（内置烧录算法没有收录这个型号），芯片内容未改动。请换接 J-Link 烧录；\
+         如果接的就是 J-Link，请把调试后端设为“SEGGER J-Link DLL 直连”（probe_backend=jlink_dll）。型号写错也会这样，请一并核对"
+    ))
+}
+
+#[cfg(not(feature = "probe-rs-backend"))]
+pub fn flash_refusal(_device: &str) -> Option<String> {
+    None
+}
+
+/// 当前程序能否用调试器调试这个乐鑫型号（IDF 目标名）。
+pub fn can_debug_esp(target: &str) -> bool {
+    cfg!(feature = "probe-rs-backend") && esp_debug::DEBUGGABLE.contains(&target)
+}
+
+/// 没有指定探针时自动挑一个，返回下标。`probes` 为各探针的 (VID, PID)。
+/// 主控和 STM32 在同一块板上时两种调试口会同时插着，挑错就会去操作另一颗芯片。
+pub fn pick_probe(probes: &[(u16, u16)], esp: Option<&str>) -> Result<usize, String> {
+    const SEGGER: u16 = 0x1366;
+    const ST: u16 = 0x0483;
+    let find = |f: &dyn Fn((u16, u16)) -> bool| probes.iter().position(|p| f(*p));
+    let builtin = |p: (u16, u16)| p == esp_debug::BUILTIN_USB;
+    let Some(target) = esp else {
+        return find(&|p| !builtin(p) && p.0 != SEGGER)
+            .or_else(|| find(&|p| !builtin(p)))
+            .ok_or_else(|| {
+                if probes.is_empty() {
+                    "未检测到任何 USB 调试器（请检查 ST-Link / CMSIS-DAP / WinUSB 驱动）".to_owned()
+                } else {
+                    "只检测到 ESP32 自带的 USB 调试口，它只能调试 ESP32 自己；请给这颗芯片接上 ST-Link、J-Link 或 CMSIS-DAP".to_owned()
+                }
+            });
+    };
+    if !esp_debug::needs_external_jtag(target) {
+        match probes.iter().filter(|p| builtin(**p)).count() {
+            0 => {}
+            1 => return Ok(find(&builtin).unwrap_or(0)),
+            n => return Err(format!("检测到 {n} 个乐鑫 USB 调试口，请在探针列表中选定要连接的那一个")),
+        }
+    }
+    // ST-Link 不能调试其他厂商的 JTAG 芯片。
+    find(&|p| !builtin(p) && p.0 != ST && p.0 != SEGGER)
+        .or_else(|| find(&|p| p.0 == SEGGER))
+        .ok_or_else(|| {
+            if esp_debug::needs_external_jtag(target) {
+                format!("{target} 没有自带的 USB 调试口，需要外接 JTAG 调试器（如 ESP-Prog）并接好 TCK/TMS/TDI/TDO 四根线；ST-Link 不能用")
+            } else {
+                format!("没有找到 {target} 的调试口。请把数据线接到芯片自带的 USB 口（S3 是接 GPIO19/20 的那个，不是经 CH340、CP2102 转接的串口）；\
+                         若已接好，在 Windows 上需要安装驱动：运行 `idf-env.exe driver install --espressif`，或在 ESP-IDF 安装器里勾选 WinUSB support for JTAG")
+            }
+        })
 }
 
 #[cfg(not(feature = "probe-rs-backend"))]
@@ -119,16 +194,25 @@ pub fn merge_probe_lists(
     out
 }
 
+fn is_esp_builtin(p: &ProbeListEntry) -> bool {
+    let is = |v: &Option<String>, want: u16| v.as_deref().and_then(|s| u16::from_str_radix(s, 16).ok()) == Some(want);
+    is(&p.vendor_id, esp_debug::BUILTIN_USB.0) && is(&p.product_id, esp_debug::BUILTIN_USB.1)
+}
+
 pub fn choose_probe_backend(
     configured_backend: &str,
     probe_selector: Option<&str>,
     dll_found: bool,
     dll_probes: &[JLinkProbeInfo],
     prs_probes: &[ProbeListEntry],
+    esp: bool,
 ) -> &'static str {
     let norm = configured_backend.trim().to_ascii_lowercase();
     if matches!(norm.as_str(), "jlink" | "jlink_dll" | "dll") {
         return "jlink_dll";
+    }
+    if esp {
+        return "probe_rs";
     }
     if matches!(norm.as_str(), "probe_rs" | "probe-rs" | "probers") {
         return "probe_rs";
@@ -161,7 +245,8 @@ pub fn choose_probe_backend(
     if dll_found && !dll_probes.is_empty() {
         return "jlink_dll";
     }
-    if !prs_probes.is_empty() {
+    // ESP32 自带的调试口不能用来调试别的芯片，不算数。
+    if prs_probes.iter().any(|p| !is_esp_builtin(p)) {
         return "probe_rs";
     }
     if dll_found {
@@ -174,6 +259,7 @@ pub fn choose_probe_backend(
 #[cfg(feature = "probe-rs-backend")]
 pub fn list_probe_rs_probes(usb_diags: &[UsbProbeDiagnostic]) -> Vec<ProbeListEntry> {
     use probe_rs::probe::list::Lister;
+    load_plugins();
     let lister = Lister::new();
     lister
         .list_all()
@@ -215,7 +301,7 @@ mod imp {
     use super::*;
     use crate::elf::{resolve_rtt_address, ElfSymbolizer};
     use crate::jlink::{
-        analyze_cortex_m, can_skip_flash, compute_file_sha256, connection_mismatch,
+        StackFrameLocation, analyze_cortex_m, can_skip_flash, compute_file_sha256, connection_mismatch,
         decode_rtt_mode, dwt_clear_watchpoint, dwt_set_watchpoint,
         is_cortex_m_cpuid, normalize_reset_mode, CoreSample, FlashIdentity, RttChannelInfo, DHCSR,
         DHCSR_S_RESET_ST, HOST_RESET_GRACE,
@@ -232,7 +318,10 @@ mod imp {
     use probe_rs::probe::list::Lister;
     use probe_rs::probe::{DebugProbeSelector, WireProtocol};
     use probe_rs::rtt::{Rtt, ScanRegion};
-    use probe_rs::{Core, CoreStatus, MemoryInterface, Permissions, Session};
+    use probe_rs::semihosting::SemihostingCommand;
+    use probe_rs::{
+        BreakpointCause, Core, CoreStatus, HaltReason, MemoryInterface, Permissions, RegisterId, Session,
+    };
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -343,6 +432,22 @@ mod imp {
         last_poll: Instant,
         poll_failures: u32,
         last_host_reset: Instant,
+        /// 乐鑫芯片的 IDF 目标名。
+        esp: Option<String>,
+        /// 型号未收录，按通用 Cortex-M 连接：能调试，不能烧录。
+        generic: bool,
+        /// 一起暂停、运行和设断点的核心数。Cortex-M 只操作核心 0。
+        cores: usize,
+        /// 当前查看的核心：哪个核停在断点上就看哪个。
+        focus: usize,
+        /// 固件崩溃时通过调试口告知的原因。
+        panic_reason: Option<String>,
+        /// 已提示过的非断点停机位置，避免重复提示。
+        reported_stop: Option<u32>,
+        /// 本次停机期间用户清除的断点，避免把停在那里误认为崩溃。
+        cleared: Vec<u32>,
+        /// 最近一次同步时乐鑫芯片是否停着。
+        stopped: bool,
     }
 
     /// 探针或目标掉线后保留连接参数，定期重连直到用户主动断开。
@@ -357,6 +462,8 @@ mod imp {
     const POLL_FAILURE_LIMIT: u32 = 4;
     const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
     const RAM_SCAN_LIMIT: u32 = 5;
+    /// 特殊寄存器 PS 的编号。
+    const XTENSA_PS: u16 = 0x100 | 230;
 
     pub struct ProbeRsManager {
         tx: Sender<Cmd>,
@@ -530,11 +637,17 @@ mod imp {
         }
     }
 
-    fn open_probe_rs_probe(selector_raw: Option<&str>, serial_num: Option<u32>) -> Result<(probe_rs::probe::Probe, Option<String>), String> {
+    fn open_probe_rs_probe(
+        selector_raw: Option<&str>,
+        serial_num: Option<u32>,
+        esp: Option<&str>,
+    ) -> Result<(probe_rs::probe::Probe, Option<String>), String> {
+        load_plugins();
         let lister = Lister::new();
         let all = lister.list_all();
+        let ids: Vec<(u16, u16)> = all.iter().map(|p| (p.vendor_id, p.product_id)).collect();
         if all.is_empty() {
-            return Err("probe-rs 未检测到任何 USB 调试器（请检查 ST-Link / CMSIS-DAP / WinUSB 驱动）".to_owned());
+            return Err(pick_probe(&ids, esp).err().unwrap_or_default());
         }
 
         if let Some(sel) = selector_raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -587,10 +700,7 @@ mod imp {
             }
         }
 
-        let first = all
-            .iter()
-            .find(|p| p.vendor_id != 0x1366)
-            .unwrap_or(&all[0]);
+        let first = &all[pick_probe(&ids, esp)?];
         let sn = first.serial_number.clone();
         let probe = first
             .open()
@@ -602,8 +712,10 @@ mod imp {
         params: &JLinkConnectParams,
         selector: Option<&str>,
     ) -> Result<ActiveSession, String> {
-        let (mut probe, serial_str) = open_probe_rs_probe(selector, params.serial_number)?;
-        let proto = if params.interface.eq_ignore_ascii_case("JTAG") {
+        let esp = crate::espidf::idf_target_name(&params.device);
+        let (mut probe, serial_str) = open_probe_rs_probe(selector, params.serial_number, esp.as_deref())?;
+        // 乐鑫芯片只有 JTAG，不必让用户去改接口设置。
+        let proto = if esp.is_some() || params.interface.eq_ignore_ascii_case("JTAG") {
             WireProtocol::Jtag
         } else {
             WireProtocol::Swd
@@ -617,13 +729,16 @@ mod imp {
 
         // 先在内置目标库里核对名称，避免型号写法不同时白白消耗已打开的 probe。
         let registry = Registry::from_builtin_families();
-        let target = probe_rs_device_candidates(&params.device)
-            .into_iter()
-            .find(|c| registry.get_target_by_name(c).is_ok())
-            .unwrap_or_else(|| params.device.clone());
-        let mut session = probe
-            .attach(target.as_str(), Permissions::default())
-            .map_err(|e| format!("probe-rs 连接芯片 `{target}` 失败: {e}"))?;
+        let (target, generic) = resolve_target(&registry, &params.device, esp.as_deref());
+        let mut session = probe.attach(target.as_str(), Permissions::default()).map_err(|e| {
+            let hint = if esp.is_some() {
+                "\n请确认型号与实际芯片一致、没有其他程序（如 OpenOCD）占用调试口；芯片处于深度睡眠，或固件把自带 USB 口的引脚改作他用时也会连不上，可按住 BOOT 再复位后重试"
+            } else {
+                ""
+            };
+            format!("probe-rs 连接芯片 `{target}` 失败: {e}{hint}")
+        })?;
+        let cores = if esp.is_some() { session.list_cores().len() } else { 1 };
         let cortex_m = session.core(0).is_ok_and(|mut c| {
             c.architecture() == Architecture::Arm
                 && c.read_word_32(0xE000_ED00).is_ok_and(is_cortex_m_cpuid)
@@ -642,7 +757,8 @@ mod imp {
         let now = Instant::now();
         Ok(ActiveSession {
             session,
-            device: target,
+            // 通用目标只有内核名，仍保留用户填的型号，后面要靠它查复位原因和看门狗寄存器。
+            device: if generic { params.device.clone() } else { target },
             interface: proto.to_string(),
             speed_khz: speed,
             serial_str,
@@ -659,7 +775,310 @@ mod imp {
             last_poll: now,
             poll_failures: 0,
             last_host_reset: now,
+            esp,
+            generic,
+            cores,
+            focus: 0,
+            panic_reason: None,
+            reported_stop: None,
+            cleared: Vec::new(),
+            stopped: false,
         })
+    }
+
+    /// 型号 → probe-rs 目标名。未收录但已知内核的型号退回通用目标，第二项为 true。
+    pub(super) fn resolve_target(registry: &Registry, device: &str, esp: Option<&str>) -> (String, bool) {
+        if let Some(t) = esp {
+            return (t.to_owned(), false);
+        }
+        let known = |n: &str| registry.get_target_by_name(n).is_ok();
+        if let Some(t) = probe_rs_device_candidates(device).into_iter().find(|c| known(c)) {
+            return (t, false);
+        }
+        match crate::chip::lookup(Some(device)).arch {
+            crate::chip::Arch::CortexM(core) if known(core) => (core.to_owned(), true),
+            _ => (device.to_owned(), false),
+        }
+    }
+
+    /// 乐鑫芯片：同步各核状态，返回是否有核停下。
+    ///
+    /// - 固件借助调试口发来的请求（semihosting）在这里处理并放行，否则固件会一直停着；
+    /// - 芯片自行复位、或第二个核刚启动时断点会丢失，在这里补上；
+    /// - 一个核停下时把其余核也停住，现场才一致。
+    fn sync_esp(a: &mut ActiveSession, events: &Sender<JLinkEvent>) -> Result<bool, probe_rs::Error> {
+        let mut halted = Vec::new();
+        let mut running = Vec::new();
+        for i in 0..a.cores {
+            match sync_core(a, i) {
+                Ok(Some(reason)) => halted.push((i, reason)),
+                Ok(None) => running.push(i),
+                Err(e) if i == 0 => return Err(e),
+                // 第二个核还没启动，或正在随芯片复位。
+                Err(_) => {}
+            }
+        }
+        a.stopped = !halted.is_empty();
+        let Some(&(first, _)) = halted.first() else {
+            a.reported_stop = None;
+            return Ok(false);
+        };
+        if !halted.iter().any(|(i, _)| *i == a.focus) {
+            a.focus = first;
+        }
+        for i in running {
+            if let Ok(mut core) = a.session.core(i) {
+                let _ = core.halt(Duration::from_millis(200));
+            }
+        }
+        if let Some((i, pc)) = halted.iter().find_map(|(i, r)| Some((*i, crash_stop(a, *i, *r)?))) {
+            a.focus = i;
+            if a.reported_stop.replace(pc) != Some(pc) {
+                let why = a.panic_reason.as_deref().map(|r| format!("：{r}")).unwrap_or_default();
+                let _ = events.send(JLinkEvent::Sys {
+                    text: format!(
+                        "⚠ 固件崩溃，CPU{i} 已停在出错位置 0x{pc:08X}{why}。连着调试器时不会打印 Backtrace，也不会自动重启；请用「诊断」查看原因和调用栈"
+                    ),
+                });
+            }
+        }
+        Ok(true)
+    }
+
+    /// 处理一个核的停机请求并补上丢失的断点；返回它停下的原因，运行中为 None。
+    fn sync_core(a: &mut ActiveSession, index: usize) -> Result<Option<HaltReason>, probe_rs::Error> {
+        let mut core = a.session.core(index)?;
+        let mut stopped = None;
+        // 固件可能接连发来几个请求；处理不完的留给下一轮。
+        for _ in 0..4 {
+            let CoreStatus::Halted(reason) = core.status()? else { break };
+            match reason {
+                HaltReason::Breakpoint(BreakpointCause::Semihosting(cmd)) => {
+                    if let SemihostingCommand::WriteConsole(req) = cmd {
+                        a.panic_reason = req.read(&mut core).ok().map(|t| t.trim().to_owned());
+                    }
+                }
+                // RISC-V 固件请求代设断点：驱动已经办妥，只差放行。
+                HaltReason::Breakpoint(BreakpointCause::Software) if at_semihosting_trap(&mut core) => {}
+                _ => {
+                    stopped = Some(reason);
+                    break;
+                }
+            }
+            core.run()?;
+        }
+        if !a.breakpoints.is_empty() && !core.inner_mut().hw_breakpoints_enabled() {
+            for b in &a.breakpoints {
+                let _ = core.set_hw_breakpoint(b.addr_u32 as u64);
+            }
+        }
+        Ok(stopped)
+    }
+
+    /// 停在不是用户设的断点上：ESP-IDF 崩溃时会在出错指令处自己设一个断点。返回停下的地址。
+    fn crash_stop(a: &mut ActiveSession, core: usize, reason: HaltReason) -> Option<u32> {
+        if !matches!(reason, HaltReason::Breakpoint(_)) {
+            return None;
+        }
+        let pc = read_core_pc_u32(&mut a.session.core(core).ok()?).ok()?;
+        let users = a.breakpoints.iter().map(|b| b.addr_u32).chain(a.cleared.iter().copied());
+        (!{ users }.any(|addr| addr == pc)).then_some(pc)
+    }
+
+    fn at_semihosting_trap(core: &mut Core<'_>) -> bool {
+        // slli x0,x0,0x1f / ebreak / srai x0,x0,7
+        const TRAP: [u32; 3] = [0x01F0_1013, 0x0010_0073, 0x4070_5013];
+        if core.architecture() != Architecture::Riscv {
+            return false;
+        }
+        let Ok(pc) = read_core_pc_u32(core) else { return false };
+        let mut words = [0u32; 3];
+        pc >= 4 && core.read_32(pc as u64 - 4, &mut words).is_ok() && words == TRAP
+    }
+
+    fn halt_target(a: &mut ActiveSession) -> Result<(), String> {
+        for i in 0..a.cores {
+            let res = a.session.core(i).and_then(|mut c| c.halt(Duration::from_millis(500)).map(|_| ()));
+            if i == 0 {
+                res.map_err(|e| format!("probe-rs 暂停失败: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_target(a: &mut ActiveSession) -> Result<(), String> {
+        let esp = a.esp.is_some();
+        a.panic_reason = None;
+        a.reported_stop = None;
+        a.cleared.clear();
+        a.stopped = false;
+        for i in 0..a.cores {
+            let res = a.session.core(i).and_then(|mut c| {
+                if esp && !c.core_halted()? {
+                    return Ok(());
+                }
+                c.run()
+            });
+            if i == 0 {
+                res.map_err(|e| format!("probe-rs 继续运行失败: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_breakpoint(a: &mut ActiveSession, addr: u32) -> Result<BreakpointInfo, String> {
+        // Thumb 地址最低位是指令集标志；乐鑫芯片的指令可以从奇数地址开始，不能抹掉。
+        let clean = if a.esp.is_some() { addr } else { addr & !1 };
+        for i in 0..a.cores {
+            let res = a.session.core(i).and_then(|mut c| c.set_hw_breakpoint(clean as u64));
+            if i == 0 {
+                res.map_err(|e| {
+                    let hint = if a.esp.is_some() { "。这类芯片通常只有 2 个硬件断点，请先清除不用的" } else { "" };
+                    format!("设置断点失败: {e}{hint}")
+                })?;
+            }
+        }
+        let bp = BreakpointInfo { handle: clean as i32, address: format!("0x{clean:08X}"), addr_u32: clean };
+        if !a.breakpoints.iter().any(|b| b.addr_u32 == clean) {
+            a.breakpoints.push(bp.clone());
+        }
+        Ok(bp)
+    }
+
+    fn step_target(a: &mut ActiveSession, sym: &Arc<Mutex<Option<ElfSymbolizer>>>) -> Result<HaltWaitResult, String> {
+        let mut core = a.session.core(a.focus).map_err(|e| format!("获取核心句柄失败: {e}"))?;
+        if a.esp.is_some() && !core.core_halted().unwrap_or(false) {
+            return Err("芯片正在运行，请先暂停或等它停在断点上再单步".into());
+        }
+        let info = core.step().map_err(|e| format!("probe-rs 单步执行失败: {e}"))?;
+        let pc = info.pc as u32;
+        Ok(HaltWaitResult {
+            halted: true,
+            timed_out: false,
+            pc: Some(format!("0x{pc:08X}")),
+            pc_location: resolve_loc(sym, pc),
+        })
+    }
+
+    fn diagnose_esp(
+        a: &mut ActiveSession,
+        sym: &Arc<Mutex<Option<ElfSymbolizer>>>,
+        events: &Sender<JLinkEvent>,
+    ) -> Result<TargetDiagnosis, String> {
+        let was_halted = sync_esp(a, events).map_err(|e| format!("查询目标运行状态失败: {e}"))?;
+        let target = a.esp.clone().unwrap_or_default();
+        let xtensa = esp_debug::is_xtensa(&target);
+        let focus = a.focus;
+        if !was_halted {
+            halt_target(a)?;
+        }
+        let diag = (|| {
+            let status = a.session.core(focus).and_then(|mut c| c.status());
+            let crashed = match status {
+                Ok(CoreStatus::Halted(r)) if was_halted => crash_stop(a, focus, r).is_some(),
+                _ => false,
+            };
+            let mut core = a.session.core(focus).map_err(|e| format!("获取核心失败: {e}"))?;
+            let pc = read_core_pc_u32(&mut core)?;
+            let mut registers = BTreeMap::new();
+            for r in core.registers().core_registers() {
+                if let Ok(v) = core.read_core_reg::<u64>(r.id()) {
+                    registers.insert(r.name().to_owned(), format!("0x{:08X}", v as u32));
+                }
+            }
+            let mut special = |id: u16| core.read_core_reg::<u64>(RegisterId(id)).ok().map(|v| v as u32);
+            let (names, cause, value) = if xtensa {
+                // 特殊寄存器编号：EXCCAUSE 232、EXCVADDR 238。
+                (["EXCCAUSE", "EXCVADDR"], special(0x100 | 232), special(0x100 | 238))
+            } else {
+                (["MCAUSE", "MTVAL"], special(0x342), special(0x343))
+            };
+            let mut fault_registers = BTreeMap::new();
+            for (n, v) in names.into_iter().zip([cause, value]) {
+                if let Some(v) = v {
+                    fault_registers.insert(n.to_owned(), format!("0x{v:08X}"));
+                }
+            }
+            let sites = if xtensa {
+                let _ = core.spill_registers();
+                let mut reg = |id: u16| core.read_core_reg::<u64>(RegisterId(id)).map_or(0, |v| v as u32);
+                let frame = esp_debug::XtensaFrame { pc, a: std::array::from_fn(|i| reg(i as u16)), ps: reg(XTENSA_PS) };
+                esp_debug::xtensa_backtrace(&frame, &mut |addr| {
+                    core.read_word_32(addr as u64).map_err(|e| e.to_string())
+                })
+            } else {
+                let ra = core.read_core_reg::<u64>(core.return_address().id()).map_or(0, |v| v as u32);
+                if ra == 0 { vec![pc] } else { vec![pc, ra.wrapping_sub(2)] }
+            };
+            drop(core);
+
+            // 寄存器里会留着上一次异常的原因，只有确实停在崩溃处才采信。
+            let fault = cause.filter(|_| crashed).and_then(|c| {
+                if xtensa { esp_debug::xtensa_fault(c) } else { esp_debug::riscv_fault(c) }
+            });
+            let mut hints = Vec::new();
+            if let Some(r) = a.panic_reason.as_ref().filter(|_| crashed) {
+                hints.push(format!("固件报告的崩溃原因：{r}"));
+            }
+            if fault.is_some() && cause.is_some_and(|c| esp_debug::has_fault_address(xtensa, c)) {
+                if let Some(v) = value {
+                    hints.push(format!(
+                        "出错时访问的地址：0x{v:08X}{}",
+                        if v < 0x1000 { "（接近 0，多为空指针或空结构体指针的成员）" } else { "" }
+                    ));
+                }
+            }
+            hints.push(
+                if crashed {
+                    "芯片停在出错位置，可继续读变量和内存；排查完请复位重新运行"
+                } else if was_halted {
+                    "芯片处于暂停状态，没有发现崩溃"
+                } else {
+                    "芯片在正常运行，这是一次瞬时取样；停在 esp_cpu_wait_for_intr 或 prvIdleTask 表示当时空闲"
+                }
+                .into(),
+            );
+            if !xtensa {
+                hints.push("RISC-V 型号只给出当前位置和上一级调用者，完整调用链请看断开调试器后串口打印的内容".into());
+            }
+            let mut backtrace: Vec<StackFrameLocation> = sites
+                .iter()
+                .enumerate()
+                .filter_map(|(i, pc)| Some(StackFrameLocation { slot: format!("#{i}"), location: resolve_loc(sym, *pc)? }))
+                .collect();
+            let lr_location = backtrace.get(1).map(|f| f.location.clone());
+            let pc_location = (!backtrace.is_empty()).then(|| backtrace.remove(0).location);
+            let active_exception = match (fault, &a.panic_reason) {
+                (Some(f), _) => Some(f.to_owned()),
+                (None, Some(r)) if crashed => Some(r.clone()),
+                (None, _) => crashed.then(|| "固件崩溃".to_owned()),
+            };
+            Ok(TargetDiagnosis {
+                halted: was_halted,
+                auto_halted_for_sample: !was_halted,
+                kept_halted_on_fault: false,
+                arch_family: format!(
+                    "{target} {}{}",
+                    if xtensa { "Xtensa" } else { "RISC-V" },
+                    if a.cores > 1 { format!(" CPU{focus}") } else { String::new() }
+                ),
+                active_exception,
+                reset_reason: None,
+                registers,
+                fault_registers,
+                fault_hints: hints,
+                pc_location,
+                lr_location,
+                exception_frame: None,
+                exception_pc_location: None,
+                exception_lr_location: None,
+                stack_backtrace: backtrace,
+            })
+        })();
+        if !was_halted {
+            let _ = run_target(a);
+        }
+        diag
     }
 
     fn session_mismatch(
@@ -696,7 +1115,11 @@ mod imp {
         a.rtt = None;
         a.rtt_scan_attempts = 0;
         a.last_host_reset = Instant::now();
+        (a.focus, a.panic_reason, a.reported_stop, a.stopped) = (0, None, None, false);
+        a.cleared.clear();
         let block = a.rtt_block_addr;
+        let rearm: Vec<u32> =
+            if a.esp.is_some() { a.breakpoints.iter().map(|b| b.addr_u32).collect() } else { Vec::new() };
         let mut core = a.session.core(0).map_err(|e| format!("获取核心失败: {e}"))?;
         let res = match core.reset_and_halt(Duration::from_millis(1000)) {
             Ok(_) => {
@@ -705,6 +1128,10 @@ mod imp {
                     if core.read_8(addr as u64, &mut magic).is_ok() && &magic == b"SEGGER RTT" {
                         let _ = core.write_8(addr as u64, &[0u8; 16]);
                     }
+                }
+                // 乐鑫芯片复位会清掉断点，趁还没运行先补上；另一个核启动后由 sync_esp 补。
+                for addr in rearm {
+                    let _ = core.set_hw_breakpoint(addr as u64);
                 }
                 let _ = events.send(JLinkEvent::Epoch { text });
                 if halt {
@@ -755,6 +1182,9 @@ mod imp {
         started: Instant,
         events: &Sender<JLinkEvent>,
     ) -> Result<FlashResult, String> {
+        if a.esp.is_some() {
+            return Err("ESP32 请打开 ESP-IDF 工程后烧录（经串口写入引导程序、分区表和程序），不支持用调试器写单个固件".into());
+        }
         let sha = compute_file_sha256(&params.firmware_path).ok();
         let identity = FlashIdentity::new(params, sha.as_ref());
         a.rtt = None;
@@ -976,7 +1406,11 @@ mod imp {
     fn diagnose_target(
         a: &mut ActiveSession,
         sym: &Arc<Mutex<Option<ElfSymbolizer>>>,
+        events: &Sender<JLinkEvent>,
     ) -> Result<TargetDiagnosis, String> {
+        if a.esp.is_some() {
+            return diagnose_esp(a, sym, events);
+        }
         let device = a.device.clone();
         let cortex_m = a.cortex_m;
         let mut core = a.session.core(0).map_err(|e| format!("获取核心失败: {e}"))?;
@@ -1039,7 +1473,7 @@ mod imp {
                 &mut |addr, len, width| read_mem_inner(&mut core, addr, len, width),
             ))
         } else {
-            // RISC-V / Xtensa 等内核没有 Cortex-M 的故障寄存器，只给出现场位置。
+            // RISC-V 等内核没有 Cortex-M 的故障寄存器，只给出现场位置。
             let loc = |name: &str| by_upper.get(name).and_then(|v| resolve_loc(sym, *v));
             Ok(TargetDiagnosis {
                 halted: was_halted,
@@ -1072,6 +1506,9 @@ mod imp {
         access: &str,
         size_bytes: u32,
     ) -> Result<WatchpointInfo, String> {
+        if !a.cortex_m {
+            return Err("数据观察点只支持 Cortex-M 内核".into());
+        }
         let used: Vec<u32> = a.watchpoints.iter().map(|w| w.slot).collect();
         let mut core = a.session.core(0).map_err(|e| format!("获取核心失败: {e}"))?;
         let cell = std::cell::RefCell::new(&mut core);
@@ -1111,11 +1548,19 @@ mod imp {
             }
             None => a.breakpoints.iter().map(|b| b.addr_u32).collect(),
         };
-        let mut core = a.session.core(0).map_err(|e| format!("获取核心失败: {e}"))?;
         for addr in &addrs {
-            core.clear_hw_breakpoint(*addr as u64)
-                .map_err(|e| format!("清除断点失败: {e}"))?;
+            for i in 0..a.cores {
+                let res = a.session.core(i).and_then(|mut c| c.clear_hw_breakpoint(*addr as u64));
+                match res {
+                    // 芯片复位后断点已不在硬件里，同样算清除成功。
+                    Err(probe_rs::Error::BreakpointOperation(probe_rs::BreakpointError::NotFound(_)))
+                        if a.esp.is_some() => {}
+                    res if i == 0 => res.map_err(|e| format!("清除断点失败: {e}"))?,
+                    _ => {}
+                }
+            }
             a.breakpoints.retain(|b| b.addr_u32 != *addr);
+            a.cleared.push(*addr);
         }
         Ok(addrs.len())
     }
@@ -1124,14 +1569,14 @@ mod imp {
     fn poll_target(a: &mut ActiveSession, events: &Sender<JLinkEvent>) -> bool {
         a.last_poll = Instant::now();
         let cortex_m = a.cortex_m;
-        let polled = a.session.core(0).and_then(|mut c| {
+        let polled = if a.esp.is_some() { sync_esp(a, events).map(|_| false) } else { a.session.core(0).and_then(|mut c| {
             if cortex_m {
                 // 必须先于 core.status() 读取：该标志读后即清。
                 c.read_word_32(DHCSR as u64).map(|v| v & DHCSR_S_RESET_ST != 0)
             } else {
                 c.status().map(|_| false)
             }
-        });
+        }) };
         match polled {
             Ok(reset) => {
                 a.poll_failures = 0;
@@ -1190,6 +1635,8 @@ mod imp {
     fn try_attach_rtt(active: &mut ActiveSession, events: &Sender<JLinkEvent>) -> (Vec<RttChannelInfo>, Vec<RttChannelInfo>) {
         let region = match active.rtt_block_addr {
             Some(addr) => ScanRegion::Exact(addr as u64),
+            // 乐鑫芯片读内存要短暂停住 CPU，而且固件一般不带 RTT，不去全盘扫描。
+            None if active.esp.is_some() => return (Vec::new(), Vec::new()),
             None => ScanRegion::Ram,
         };
         let attached = {
@@ -1403,6 +1850,11 @@ mod imp {
                                         sess.device, sess.interface, sess.speed_khz
                                     ),
                                 });
+                                if sess.generic {
+                                    let _ = events.send(JLinkEvent::Sys {
+                                        text: format!("{} 用当前调试器只能调试，不能烧录；烧录请换接 J-Link", sess.device),
+                                    });
+                                }
                                 let (up, down) = try_attach_rtt(&mut sess, &events);
                                 up_channels = up;
                                 down_channels = down;
@@ -1476,47 +1928,13 @@ mod imp {
                         let _ = reply.send(res);
                     }
                     Cmd::Halt { reply } => {
-                        let res = match active.as_mut() {
-                            Some(a) => a
-                                .session
-                                .core(0)
-                                .and_then(|mut c| c.halt(Duration::from_millis(500)).map(|_| ()))
-                                .map_err(|e| format!("probe-rs 暂停失败: {e}")),
-                            None => Err("probe-rs 未连接".to_owned()),
-                        };
-                        let _ = reply.send(res);
+                        let _ = reply.send(with_active(&mut active, halt_target));
                     }
                     Cmd::Run { reply } => {
-                        let res = match active.as_mut() {
-                            Some(a) => a
-                                .session
-                                .core(0)
-                                .and_then(|mut c| c.run())
-                                .map_err(|e| format!("probe-rs 继续运行失败: {e}")),
-                            None => Err("probe-rs 未连接".to_owned()),
-                        };
-                        let _ = reply.send(res);
+                        let _ = reply.send(with_active(&mut active, run_target));
                     }
                     Cmd::Step { reply } => {
-                        let res = match active.as_mut() {
-                            Some(a) => match a.session.core(0) {
-                                Ok(mut core) => match core.step() {
-                                    Ok(info) => {
-                                        let pc = info.pc as u32;
-                                        Ok(HaltWaitResult {
-                                            halted: true,
-                                            timed_out: false,
-                                            pc: Some(format!("0x{pc:08X}")),
-                                            pc_location: resolve_loc(&sym, pc),
-                                        })
-                                    }
-                                    Err(e) => Err(format!("probe-rs 单步执行失败: {e}")),
-                                },
-                                Err(e) => Err(format!("获取核心句柄失败: {e}")),
-                            },
-                            None => Err("probe-rs 未连接".to_owned()),
-                        };
-                        let _ = reply.send(res);
+                        let _ = reply.send(with_active(&mut active, |a| step_target(a, &sym)));
                     }
                     Cmd::WaitForHalt { timeout_ms, reply } => {
                         pending_halts.push(PendingHaltWait {
@@ -1525,30 +1943,7 @@ mod imp {
                         });
                     }
                     Cmd::SetBreakpoint { addr, reply } => {
-                        let res = match active.as_mut() {
-                            Some(a) => match a.session.core(0) {
-                                Ok(mut core) => {
-                                    let clean = addr & !1;
-                                    match core.set_hw_breakpoint(clean as u64) {
-                                        Ok(()) => {
-                                            let bp = BreakpointInfo {
-                                                handle: clean as i32,
-                                                address: format!("0x{clean:08X}"),
-                                                addr_u32: clean,
-                                            };
-                                            if !a.breakpoints.iter().any(|b| b.addr_u32 == clean) {
-                                                a.breakpoints.push(bp.clone());
-                                            }
-                                            Ok(bp)
-                                        }
-                                        Err(e) => Err(format!("设置断点失败: {e}")),
-                                    }
-                                }
-                                Err(e) => Err(format!("获取核心句柄失败: {e}")),
-                            },
-                            None => Err("probe-rs 未连接".to_owned()),
-                        };
-                        let _ = reply.send(res);
+                        let _ = reply.send(with_active(&mut active, |a| set_breakpoint(a, addr)));
                     }
                     Cmd::ClearBreakpoint { handle, reply } => {
                         let _ = reply.send(with_active(&mut active, |a| clear_breakpoint(a, handle)));
@@ -1606,7 +2001,7 @@ mod imp {
                     }
                     Cmd::SamplePc { reply } => {
                         let res = match active.as_mut() {
-                            Some(a) => match a.session.core(0) {
+                            Some(a) => match a.session.core(a.focus) {
                                 Ok(mut c) => {
                                     let was_halted = c.core_halted().unwrap_or(false);
                                     if !was_halted {
@@ -1625,7 +2020,7 @@ mod imp {
                         let _ = reply.send(res);
                     }
                     Cmd::Diagnose { reply } => {
-                        let _ = reply.send(with_active(&mut active, |a| diagnose_target(a, &sym)));
+                        let _ = reply.send(with_active(&mut active, |a| diagnose_target(a, &sym, &events)));
                     }
                     Cmd::WriteRtt {
                         channel,
@@ -1704,7 +2099,9 @@ mod imp {
                 while i < pending_halts.len() {
                     let mut resolved: Option<Result<HaltWaitResult, String>> = None;
                     if let Some(a) = active.as_mut() {
-                        if let Ok(mut core) = a.session.core(0) {
+                        // 乐鑫芯片以 poll_target 的同步结果为准：固件借调试口发请求时的短暂停顿不算命中。
+                        let idle = a.esp.is_some() && !a.stopped;
+                        if let (false, Ok(mut core)) = (idle, a.session.core(a.focus)) {
                             if let Ok(CoreStatus::Halted(_)) = core.status() {
                                 let pc = read_core_pc_u32(&mut core).ok();
                                 resolved = Some(Ok(HaltWaitResult {
@@ -1959,18 +2356,83 @@ mod tests {
             connection: "USB".into(),
             driver_hint: None,
         }];
-        assert_eq!(choose_probe_backend("auto", None, true, &dll, &prs), "jlink_dll");
+        assert_eq!(choose_probe_backend("auto", None, true, &dll, &prs, false), "jlink_dll");
         assert_eq!(
-            choose_probe_backend("auto", Some("0483:374B:ST123"), true, &dll, &prs),
+            choose_probe_backend("auto", Some("0483:374B:ST123"), true, &dll, &prs, false),
             "probe_rs"
         );
         assert_eq!(
-            choose_probe_backend("probe_rs", None, true, &dll, &prs),
+            choose_probe_backend("probe_rs", None, true, &dll, &prs, false),
             "probe_rs"
         );
         assert_eq!(
-            choose_probe_backend("auto", None, false, &[], &prs),
+            choose_probe_backend("auto", None, false, &[], &prs, false),
             "probe_rs"
         );
+    }
+
+    const ESP: (u16, u16) = (0x303A, 0x1001);
+    const STLINK: (u16, u16) = (0x0483, 0x374B);
+    const JLINK: (u16, u16) = (0x1366, 0x0105);
+    const ESP_PROG: (u16, u16) = (0x0403, 0x6010);
+
+    #[test]
+    fn picks_the_probe_that_belongs_to_the_chip() {
+        // 同一块板上 S3 的 USB 口与 STM32 的 ST-Link 同时插着，顺序不固定。
+        for both in [[ESP, STLINK], [STLINK, ESP]] {
+            assert_eq!(both[pick_probe(&both, None).unwrap()], STLINK);
+            assert_eq!(both[pick_probe(&both, Some("esp32s3")).unwrap()], ESP);
+        }
+        assert_eq!(pick_probe(&[JLINK, STLINK], None), Ok(1));
+        assert_eq!(pick_probe(&[ESP, JLINK], None), Ok(1));
+        assert_eq!(pick_probe(&[STLINK, ESP_PROG], Some("esp32")), Ok(1));
+        assert!(pick_probe(&[ESP], None).unwrap_err().contains("只能调试 ESP32 自己"));
+        assert!(pick_probe(&[STLINK], Some("esp32s3")).unwrap_err().contains("驱动"));
+        assert!(pick_probe(&[ESP, ESP], Some("esp32s3")).unwrap_err().contains("2 个"));
+        // 老型号没有自带调试口，插着的那个属于别的芯片。
+        assert!(pick_probe(&[ESP], Some("esp32")).unwrap_err().contains("ESP-Prog"));
+        assert!(pick_probe(&[], None).is_err());
+    }
+
+    #[test]
+    fn esp_usb_port_does_not_count_as_a_probe_for_other_chips() {
+        let esp = vec![ProbeListEntry {
+            backend: "probe_rs".into(),
+            id: "303A:1001:AA".into(),
+            serial_number: Some("AA".into()),
+            vendor_id: Some("303A".into()),
+            product_id: Some("1001".into()),
+            product: "ESP JTAG".into(),
+            connection: "USB".into(),
+            driver_hint: None,
+        }];
+        assert_eq!(choose_probe_backend("auto", None, true, &[], &esp, false), "jlink_dll");
+        assert_eq!(choose_probe_backend("auto", None, true, &[], &esp, true), "probe_rs");
+    }
+
+    #[cfg(feature = "probe-rs-backend")]
+    #[test]
+    fn covers_every_espressif_and_stm32_series() {
+        for t in esp_debug::DEBUGGABLE {
+            assert_eq!(has_builtin_target(t), Some(true), "{t}");
+        }
+        load_plugins();
+        let registry = probe_rs::config::Registry::from_builtin_families();
+        let resolve = |d: &str| imp::resolve_target(&registry, d, None);
+        for d in ["STM32H563ZI", "STM32H563ZIT6", "STM32F407ZGT6", "STM32G071RB", "STM32U575ZI"] {
+            assert!(!resolve(d).1, "{d}");
+        }
+        // 没收录的型号按内核连接。
+        assert_eq!(resolve("STM32WL33CC"), ("Cortex-M0+".to_owned(), true));
+        assert_eq!(resolve("STM32U3C5ZI"), ("Cortex-M33".to_owned(), true));
+        assert_eq!(resolve("不认识的型号"), ("不认识的型号".to_owned(), false));
+
+        // 能调试不等于能烧录：没有烧录算法的要提示换 J-Link。
+        for d in ["STM32H563ZIT6", "STM32F407ZGT6", "STM32U575ZI"] {
+            assert_eq!(flash_refusal(d), None, "{d}");
+        }
+        for d in ["STM32WL33CC", "STM32U3C5ZI", "Cortex-M33", "不认识的型号"] {
+            assert!(flash_refusal(d).is_some_and(|m| m.contains("换接 J-Link")), "{d}");
+        }
     }
 }

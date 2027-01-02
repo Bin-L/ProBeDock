@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { devicesInRows, nextDeviceNames, sameDevice } from "../src/devices.ts";
+import { coreDebugBlocked, devicesInRows, isEsp, nextDeviceNames, sameDevice } from "../src/devices.ts";
 import { filterRows, formatLogCopyLine } from "../src/logUtils.ts";
 import type { Row } from "../src/types.ts";
 
@@ -40,4 +40,15 @@ test("device names compare case-insensitively", () => {
   assert.equal(sameDevice("STM32", " stm32 "), true);
   assert.equal(sameDevice("STM32", "ESP32"), false);
   assert.equal(sameDevice(null, undefined), true);
+});
+
+test("debug buttons need the probe to be on this chip", () => {
+  const base = { esp: true, probeConnected: false, multiDevice: true, probeDevice: null, activeDevice: "S3" };
+  assert.match(coreDebugBlocked(base) ?? "", /连接调试器/);
+  assert.equal(coreDebugBlocked({ ...base, probeConnected: true, probeDevice: "S3" }), undefined);
+  assert.match(coreDebugBlocked({ ...base, probeConnected: true, probeDevice: "H563" }) ?? "", /H563/);
+  // 单设备、非 ESP32：保持可点，由守护进程给出具体错误。
+  assert.equal(coreDebugBlocked({ ...base, esp: false, multiDevice: false }), undefined);
+  assert.equal(isEsp("esp32s3"), true);
+  assert.equal(isEsp("STM32H563ZI"), false);
 });
