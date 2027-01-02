@@ -194,10 +194,20 @@ export function useWorkbench() {
   }, []);
 
   /** 编译、烧录、连接都以守护进程里的配置为准，执行前先提交未保存的修改。 */
-  const commitConfig = async () => {
+  const cfgRef = useRef(cfg);
+  cfgRef.current = cfg;
+  const commitQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const switchingDeviceRef = useRef(false);
+  const commitConfig = (): Promise<void> => {
+    // 逐个保存：自动保存和切换芯片同时发生时，晚到的旧内容不能存到另一颗芯片上。
+    const run = commitQueueRef.current.then(saveDirtyConfig);
+    commitQueueRef.current = run.catch(() => {});
+    return run;
+  };
+  const saveDirtyConfig = async () => {
     if (!dirtyConfigRef.current) return;
     const rev = configRevRef.current;
-    const res = await api.saveConfig(cfg);
+    const res = await api.saveConfig(cfgRef.current);
     lastDaemonCfgRef.current = JSON.stringify(res.config);
     if (configRevRef.current === rev) {
       dirtyConfigRef.current = false;
@@ -821,6 +831,7 @@ export function useWorkbench() {
     await runAction("device", async () => {
       setMode("live");
       await commitConfig();
+      switchingDeviceRef.current = true;
       await api.manageDevices(action);
       // 表单、解析结果和寄存器都属于原来的设备。
       configRevRef.current += 1;
@@ -844,6 +855,7 @@ export function useWorkbench() {
       }
       done = true;
     });
+    switchingDeviceRef.current = false;
     return done;
   };
 
@@ -1007,8 +1019,10 @@ export function useWorkbench() {
   // 改完设置自动保存。文本框等失去焦点再存，避免把输到一半的内容存进去。
   const commitRef = useRef(commitConfig);
   commitRef.current = commitConfig;
+  // 换工程是确认过的操作，光标还在输入框里也要马上保存，AI 工具才会用新工程。
+  const saveNowRef = useRef(false);
   const autoSave = useCallback(async () => {
-    if (mode !== "live" || !dirtyConfigRef.current) return;
+    if (mode !== "live" || !dirtyConfigRef.current || switchingDeviceRef.current) return;
     try {
       await commitRef.current();
     } catch (e) {
@@ -1020,7 +1034,10 @@ export function useWorkbench() {
     const timer = window.setTimeout(() => {
       const el = document.activeElement;
       const typing = el instanceof HTMLInputElement && !["checkbox", "radio", "button"].includes(el.type);
-      if (!typing) void autoSave();
+      if (!typing || saveNowRef.current) {
+        saveNowRef.current = false;
+        void autoSave();
+      }
     }, 400);
     return () => window.clearTimeout(timer);
   }, [cfg, autoSave]);
@@ -1045,6 +1062,7 @@ export function useWorkbench() {
       setSvdLoadedFrom("");
     }
     projectOwnerRef.current = path;
+    saveNowRef.current = true;
   };
 
   const flashBaseParams = () => ({
@@ -1084,7 +1102,7 @@ export function useWorkbench() {
         applyProject(res.project.project_path, res.project.targets);
         setBannerMsg({
           kind: "ok",
-          text: `已解析 Keil 工程 (${res.project.targets.length} 个 Target)`,
+          text: `已打开 Keil 工程，${res.project.targets.length} 个目标`,
         });
       } else if ("unified" in res) {
         setProjectInfo(null);
@@ -1095,7 +1113,7 @@ export function useWorkbench() {
           kind: needsChip ? "warn" : "ok",
           text: needsChip
             ? "已识别 ESP-IDF 工程，但它还没有选定芯片。请先在「设备」里填写芯片型号（如 ESP32-S3）再编译"
-            : `已解析 [${res.unified.kind}] 工程 (${res.unified.targets.length} 个目标)`,
+            : `已打开工程，${res.unified.targets.length} 个目标`,
         });
       }
     });

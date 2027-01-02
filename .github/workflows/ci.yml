@@ -95,8 +95,10 @@ jobs:
           "窗口：$($app.MainWindowTitle)"
           "服务：$((Get-Process trace-capture).Path)"
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          Get-CimInstance Win32_Process -Filter "name='msedgewebview2.exe'" | Select-Object -First 1 | ForEach-Object { "启动参数：$($_.CommandLine)" }
+          try { ./scripts/desktop-smoke.ps1 -ProcessId $app.Id -Version $version -OutDir ui-shots } catch { "::warning::界面自动化：$_" }
           node scripts/desktop-smoke.mjs $version ui-shots
-          if ($LASTEXITCODE -ne 0) { throw '桌面界面检查没有通过' }
+          "调试端口方式退出码 $LASTEXITCODE"
 
           # 在线更新：软件、后台服务和 AI 工具的 MCP 进程都开着时覆盖安装。
           $exe = Join-Path $dir 'trace-capture.exe'

@@ -21,7 +21,7 @@ async function until(what, ms, fn) {
   throw new Error(`${what}超时：${last}`);
 }
 
-const page = await until("连接界面", 30000, async () =>
+const page = await until("连接界面", 5000, async () =>
   (await (await fetch("http://127.0.0.1:9222/json")).json()).find((t) => t.type === "page")
 );
 const ws = new WebSocket(page.webSocketDebuggerUrl);
