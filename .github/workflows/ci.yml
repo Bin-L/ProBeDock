@@ -121,6 +121,12 @@ jobs:
 
           # 手动双击安装包升级。
           Start-Sleep 2
+          Invoke-WebRequest https://update.orivo.top/probedock/packages/ProbeDock_0.0.5_x64-setup.exe -OutFile "$env:RUNNER_TEMP/old.exe"
+          '对照：0.0.5 安装包'
+          try { ./scripts/installer-upgrade-check.ps1 -Setup "$env:RUNNER_TEMP/old.exe" -Dir $dir -Version 0.0.5 -OutDir ui-shots -From 0.0.5 -Control } catch { "对照结果：$_" }
+          Stop-Process -Name ProbeDock, trace-capture -Force -ErrorAction Ignore
+          Start-Sleep 2
+          '本次：新安装包'
           ./scripts/installer-upgrade-check.ps1 -Setup $setup[0].FullName -Dir $dir -Version $version -OutDir ui-shots
           Stop-Process -Name ProbeDock, trace-capture -Force -ErrorAction Ignore
       - uses: actions/upload-artifact@v4

@@ -1,6 +1,6 @@
 # 像用户一样逐页点完安装程序，确认升级时默认直接覆盖、没有先卸载旧版。
 # 用法：installer-upgrade-check.ps1 -Setup <安装包> -Dir <已安装目录> -Version <版本> -OutDir <截图目录>
-param([string]$Setup, [string]$Dir, [string]$Version, [string]$OutDir)
+param([string]$Setup, [string]$Dir, [string]$Version, [string]$OutDir, [string]$From = '0.0.1', [switch]$Control)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -TypeDefinition @'
@@ -30,6 +30,25 @@ public static class Win {
     }, IntPtr.Zero);
     return found;
   }
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr p);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  public static string Describe(uint pid) {
+    var o = new StringBuilder();
+    EnumWindows((h, p) => {
+      uint q; GetWindowThreadProcessId(h, out q);
+      if (q != pid) return true;
+      var t = new StringBuilder(256); var c = new StringBuilder(256);
+      GetWindowTextW(h, t, 256); GetClassNameW(h, c, 256);
+      o.Append("[" + h + " " + c + " '" + t + "' v=" + IsWindowVisible(h) + " e=" + IsWindowEnabled(h) + "]");
+      return true;
+    }, IntPtr.Zero);
+    return o.ToString();
+  }
+  public static void Command(IntPtr top) { PostMessageW(top, 0x0111, (IntPtr)1, GetDlgItem(top, 1)); }
   public static bool Checked(IntPtr h) {
     IntPtr r;
     SendMessageTimeoutW(h, 0x00F0, IntPtr.Zero, IntPtr.Zero, 2, 1000, out r);
@@ -55,7 +74,7 @@ function Save-Shot($name) {
 
 # 装成旧版本的样子。卸载程序会删掉整个注册表项，留个记号就能看出有没有卸载过。
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProbeDock'
-Set-ItemProperty $key DisplayVersion '0.0.1'
+Set-ItemProperty $key DisplayVersion $From
 Set-ItemProperty $key UpgradeCheck 'kept'
 Set-Content (Join-Path $Dir 'ProbeDock.html') 'old'
 
@@ -63,8 +82,10 @@ $p = Start-Process $Setup -PassThru
 $checked = $false
 $last = ''
 $state = ''
+$tried = ''
+$tries = 0
 $hwnd = [IntPtr]::Zero
-$end = (Get-Date).AddSeconds(90)
+$end = (Get-Date).AddSeconds(45)
 try {
   while (-not $p.HasExited) {
     if ((Get-Date) -gt $end) { throw "安装没有在 90 秒内完成，停在：$last" }
@@ -85,14 +106,21 @@ try {
       if (-not [Win]::Checked($radio)) { throw '默认没有选中直接覆盖安装' }
       $checked = $true
     }
-    [Win]::ClickNext($hwnd) | Out-Null
+    $tries = if ($page -eq $tried) { $tries + 1 } else { 1 }
+    $tried = $page
+    $clicked = [Win]::ClickNext($hwnd)
+    if ($tries -gt 4 -and $tries -le 16) {
+      "第 $tries 次：按钮可点=$clicked 前台=$([Win]::GetForegroundWindow()) 本窗口=$hwnd 窗口=$([Win]::Describe($p.Id))"
+      if ($tries -ge 8 -and $tries -lt 12) { '改发 WM_COMMAND'; [Win]::Command($hwnd) }
+      if ($tries -ge 12) { '改按回车'; [Win]::SetForegroundWindow($hwnd) | Out-Null; [Windows.Forms.SendKeys]::SendWait('{ENTER}') }
+    }
   }
 } catch {
   Save-Shot 'installer-failed'
   Stop-Process -Id $p.Id -Force -ErrorAction Ignore
   throw
 }
-if (-not $checked) { throw '没有出现升级选择页面' }
+if (-not $checked -and -not $Control) { throw '没有出现升级选择页面' }
 $now = Get-ItemProperty $key
 if ($now.UpgradeCheck -ne 'kept') { throw '升级过程中卸载了旧版' }
 if ($now.DisplayVersion -ne $Version) { throw "注册的版本应为 $Version，实际 $($now.DisplayVersion)" }
