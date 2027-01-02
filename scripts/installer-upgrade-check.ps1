@@ -15,6 +15,7 @@ public static class Win {
   [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint ms, out IntPtr r);
   [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+  [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   // 窗口里可见控件的文字。
@@ -61,23 +62,30 @@ Set-Content (Join-Path $Dir 'ProbeDock.html') 'old'
 $p = Start-Process $Setup -PassThru
 $checked = $false
 $last = ''
+$state = ''
+$hwnd = [IntPtr]::Zero
 $end = (Get-Date).AddSeconds(90)
 try {
   while (-not $p.HasExited) {
     if ((Get-Date) -gt $end) { throw "安装没有在 90 秒内完成，停在：$last" }
     Start-Sleep -Milliseconds 800
     $p.Refresh()
-    if ($p.HasExited -or $p.MainWindowHandle -eq 0) { continue }
-    $texts = [Win]::Texts($p.MainWindowHandle)
+    if ($p.HasExited) { break }
+    if ($hwnd -eq 0) { $hwnd = $p.MainWindowHandle }
+    if ($hwnd -eq 0) { continue }
+    $now = "无响应=$([Win]::IsHungAppWindow($hwnd)) 软件进程=$(@(Get-Process ProbeDock -ErrorAction Ignore).Count)"
+    if ($now -ne $state) { "$(Get-Date -Format HH:mm:ss) $now"; $state = $now }
+    $texts = [Win]::Texts($hwnd)
     $page = ($texts.Values | Select-Object -Unique) -join ' | '
-    if ($page -ne $last) { "页面：$page"; $last = $page }
+    # 页面刚切换时控件还没建完，等内容稳定了再操作。
+    if ($page -ne $last) { "页面：$page"; $last = $page; continue }
     $radio = $texts.Keys | Where-Object { $texts[$_] -eq '直接覆盖安装' } | Select-Object -First 1
     if ($radio -and -not $checked) {
       Save-Shot 'installer'
       if (-not [Win]::Checked($radio)) { throw '默认没有选中直接覆盖安装' }
       $checked = $true
     }
-    [Win]::ClickNext($p.MainWindowHandle) | Out-Null
+    [Win]::ClickNext($hwnd) | Out-Null
   }
 } catch {
   Save-Shot 'installer-failed'
